@@ -2,6 +2,10 @@
 
 A live terminal trading dashboard for **polymarket.com**, the international platform, not Polymarket US. Runs on your own computer with paper trading on by default. It needs no paid API, account, or wallet for paper mode.
 
+![Five-minute BTC dashboard in paper mode, with live Up/Down quotes, a capped Kelly ticket, and the oracle results tape](docs/screenshots/crypto.png)
+
+[Run locally](#run-locally) · [Dashboard tour](#dashboard-tour) · [Keyboard shortcuts](#keyboard-shortcuts)
+
 ## Run locally
 
 Use Node.js 24+ and npm. From the repository:
@@ -13,7 +17,7 @@ npm test
 npm start
 ```
 
-Use an interactive terminal with at least **84 columns × 25 rows**; 120 × 38 is more comfortable. Press **?** for help, **1–4** for the trading/research desks, **5–7** for ledger, wallet, and risk controls. The footer lists the current view's keys. Use **l** to switch paper/live, **x** to stop automation, **Esc** to cancel a prompt, and **q** to quit. Prompts use arrow keys to choose options and Enter to submit. Typing replaces a prefilled value.
+Use an interactive terminal with at least **84 columns × 25 rows**; 120 × 38 is more comfortable. The footer lists the current view's keys. Prompts use arrow keys to choose options and Enter to submit. Typing replaces a prefilled value.
 
 The browser dashboard is optional: run `npm run build && npm run web` and open **http://127.0.0.1:8787**. Run a single instance; stop the terminal app before launching the web app. Both use the same data and loopback backend. Do not expose it through a proxy, container port, or tunnel. It has no multiuser authentication and anyone with local machine access could operate it. Outbound connections go to public market/forecast feeds, the wallet RPC, and the CLOB when live is enabled.
 
@@ -26,6 +30,67 @@ Copy `.env.example` to `.env` only if you want to customize settings:
 | `POLYGON_RPC_URL` | Polygon mainnet RPC (chain 137). Defaults to viem's Polygon RPC; change it if the shared endpoint is unavailable. |
 | `POLYMARKET_PRIVATE_KEY` | Optional existing signer from the local process environment, used only if no local keystore exists. Prefer the encrypted wallet; never commit a key. |
 | `POLYMARKET_WALLET_ADDRESS` | Optional existing account/funder address for the environment signer; defaults to the signer's EOA. Set the actual Deposit Wallet address for an already deployed Deposit Wallet. |
+
+## Dashboard tour
+
+All seven views were captured in paper mode with public market data, an example research note, one simulated fill, and no wallet configured.
+
+### 1. Kelly
+
+Enter a probability and limit price to see raw and fee-adjusted edge, the Kelly fraction, and the capped stake alongside live order book depth.
+
+![Kelly sizing ticket, live CLOB depth, and price history](docs/screenshots/kelly.png)
+
+### 2. Research
+
+Review market activity and price history, size a thesis, and save timestamped notes. This desk does not submit orders.
+
+![Market intelligence view with a thesis sizing ticket, research log, and recent trades](docs/screenshots/research.png)
+
+### 3. Five-minute crypto
+
+Watch the active window countdown, Up/Down quotes, oracle opening reference, and recent results. The ticket shows the stake after spend and risk caps.
+
+![Five-minute BTC window with bid and ask prices, countdown, and recent oracle results](docs/screenshots/crypto.png)
+
+### 4. Weather
+
+Compare Open-Meteo ensemble frequencies with the Yes order book for each temperature bucket. The view shows the settlement station, net edge, and capped stake.
+
+![Weather forecast and Yes order book for each NYC temperature bucket](docs/screenshots/weather.png)
+
+### 5. Ledger
+
+Review paper and live orders, including mode, cost, status, and P&L when available.
+
+![Execution ledger showing a simulated BTC fill](docs/screenshots/ledger.png)
+
+### 6. Wallet
+
+Manage the local encrypted Polygon keystore and check pUSD and POL balances when a wallet is configured.
+
+![Polygon wallet view before a keystore has been created](docs/screenshots/wallet.png)
+
+### 7. Risk
+
+Review the bankroll, minimum net edge, per-bet limit, and daily loss cap. Edit these settings in paper mode.
+
+![Risk settings showing bankroll, edge threshold, per-bet limit, and daily cap](docs/screenshots/risk.png)
+
+### Keyboard shortcuts
+
+| Where | Keys |
+| --- | --- |
+| Any view | `1` Kelly · `2` Research · `3` Crypto · `4` Weather · `5` Ledger · `6` Wallet · `7` Risk |
+| Any view | `l` switch paper/live (enabling live requires confirmation) · `Ctrl+L` disable live · `x` stop automation · `?` toggle help · `q` quit |
+| Prompts | Arrow keys select an option · `Enter` confirms · `Esc` cancels |
+| Kelly | `f` search · `m` choose market · `o` choose outcome · `e` edit inputs · `p` place limit · `a` arm automation |
+| Research | `f` search · `m` choose market · `o` choose outcome · `e` edit probability · `n` write note |
+| Crypto | `[` / `]` cycle assets · `o` choose side · `e` edit estimate and spend · `p` trade · `a` arm window rule |
+| Weather | `[` / `]` cycle events · `p` buy bucket · `a` arm strongest-bucket rule |
+| Ledger | `c` cancel open order |
+| Wallet | `g` generate · `i` import · `u` unlock · `k` lock · `b` refresh balances · `v` export · `t` transfer · `s` set up approvals |
+| Risk | `e` edit bankroll, edge threshold, per-bet limit, and daily loss cap |
 
 ## Desks
 
