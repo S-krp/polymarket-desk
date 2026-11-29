@@ -76,16 +76,21 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
     throw fail('Execution was disarmed before the order was sent.', 409);
   }
   let response;
-  try { response = await service.submit(trade); }
+  try { response = await service.submit(trade, armed); }
   catch {
     trade.status = 'unverified';
     await save();
     throw fail('Exchange response could not be verified. Live ordering is blocked; inspect your wallet before retrying.', 502);
   }
+  if (response.canceled) {
+    trade.status = 'canceled';
+    await save();
+    throw fail('Execution was disarmed before the order was sent.', 409);
+  }
   if (!response.ok) {
     trade.status = 'rejected';
     await save();
-    throw fail('Polymarket rejected the order. Check approvals, liquidity and balance.', 409);
+    throw fail(response.error ?? 'Polymarket rejected the order. Check approvals, liquidity and balance.', 409);
   }
   Object.assign(trade, { orderId: response.orderId, status: response.orderId ? 'open' : 'unverified' });
   await save();
