@@ -9,7 +9,10 @@
     "start": "node --env-file-if-exists=.env terminal.js",
     "web": "node --env-file-if-exists=.env server.js",
     "test": "node --test",
-    "dev": "vite --host 127.0.0.1"
+    "dev": "vite --host 127.0.0.1",
+    "us": "node --env-file-if-exists=.env us/terminal.js",
+    "us:web": "node --env-file-if-exists=.env us/server.js",
+    "us:build": "vite build us"
   },
   "dependencies": {
     "@polymarket/client": "0.20.1",

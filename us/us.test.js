@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import { createPrivateKey, createPublicKey, randomBytes, verify } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { risk } from '../desk.js';
+import { usLiveClient, usOrder, usSigner } from './live.js';
+import { isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
+import { getFill, researchStats, settingsDefault, sizedKelly } from './risk.js';
+import { createUSDesk } from './server.js';
+import { cryptoSignal, strategyNames } from './strategies.js';
+import { readMarketFrame, streamMarket } from './stream.js';
+import { closeTrade, refreshTrade, submitTrade } from './trading.js';
+import { weatherRange } from './weather.js';
+
+const slug = 'us-fixture';
+const end = () => new Date(Date.now() + 60000).toISOString();
+const raw = () => ({ slug, id: '123', question: 'Fixture?', active: true, closed: false, endDate: end(),
+  status: 'MARKET_STATUS_OPEN', minimumTradeQty: 1, orderPriceMinTickSize: .001,
+  marketSides: [{ long: true }, { long: false }] });
+const money = value => ({ value: String(value), currency: 'USD' });
+const level = (price, size) => ({ px: money(price), qty: String(size) });
+const rawBook = () => ({ marketSlug: slug, state: 'MARKET_STATE_OPEN', transactTime: new Date().toISOString(),
+  bids: [level(.29, 15), level(.32, 30)], offers: [level(.55, 50), level(.33, 2), level(.36, 20)] });
+const book = () => normalizeBookUS(rawBook(), slug, true, marketUS(raw()));
+const input = { desk: 'kelly', slug, outcome: slug + ':yes', orderType: 'market', probability: .95, budget: 4 };
+const venue = { bySlug: async () => marketUS(raw()), book: async (_id, ttl) => {
+  assert.equal(ttl, 0);
+  return book();
+}, settlementMarket: async () => null };
+const state = () => ({ settings: { ...settingsDefault }, trades: [] });
+
+test('US quote normalization sorts both sides, complements No depth, and refuses invalid shape', () => {
+  const m = marketUS(raw());
+  assert.equal(m.rate, .0695);
+  const no = normalizeBookUS(rawBook(), slug, false, m);
+  assert.deepEqual(no.bids[0], { price: .67, size: 2 });
+  assert.deepEqual(no.asks[0], { price: .68, size: 30 });
+  assert.equal(book().asks[0].price, .33);
+  assert.throws(() => normalizeBookUS({ ...rawBook(), marketSlug: 'wrong' }, slug, true, m), /Unrecognized/);
+  assert.throws(() => normalizeBookUS({ ...rawBook(), bids: [level(.2, 'Infinity')] }, slug, true, m), /Invalid/);
+});
+
+test('public feed honors Retry-After and avoids hammering a rate-limited gateway', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let responses = 0;
+  const fetcher = t.mock.method(globalThis, 'fetch', async () => responses++ === 0
+    ? Response.json({}, { status: 429, headers: { 'Retry-After': '2' } }) : Response.json({ ok: true }));
+  await assert.rejects(json('https://public-fixture.invalid/book'), /rate-limited/);
+  await assert.rejects(json('https://public-fixture.invalid/search'), /rate-limited/);
+  assert.equal(fetcher.mock.callCount(), 1);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(await json('https://public-fixture.invalid/book'), { ok: true });
+});
+
+test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {
+  const ledger = state(), save = async () => {}, armed = () => true;
+  const trade = await submitTrade({ input, state: ledger, save, armed, mode: 'paper', venue });
+  assert.equal(trade.shares, 10);
+  assert.equal(trade.limit, .36);
+  assert.ok(Math.abs(trade.fillPrice - (2 * .33 + 8 * .36) / 10) < 1e-10);
+  assert.ok(Math.abs(trade.fees - .0695 * (2 * .33 * .67 + 8 * .36 * .64)) < 1e-10);
+  await closeTrade({ trade, trades: ledger.trades, save, armed, venue });
+  assert.equal(trade.status, 'settled');
+  assert.equal(trade.exitPrice, .32);
+  assert.ok(trade.pnl < 0);
+  assert.equal(risk(ledger.trades, 'paper', ledger.settings).losses, -trade.pnl);
+  const resting = await submitTrade({ input: { ...input, orderType: 'limit', limit: .30 }, state: ledger, save, armed, mode: 'paper', venue });
+  assert.equal(resting.status, 'open');
+  await refreshTrade(resting, null, { ...venue, book: async () => ({ ...book(), asks: [{ price: .27, size: 50 }] }) });
+  assert.equal(resting.status, 'filled');
+  assert.ok(Math.abs(resting.fillPrice - .27) < 1e-10);
+});
+
+test('paper preserves twenty different lots in the same market and rejects stale or empty snapshots', async () => {
+  const ledger = state(), save = async () => {}, armed = () => true;
+  for (let i = 0; i < 20; i++) {
+    const ask = .2 + i / 1000;
+    await submitTrade({ input: { ...input, budget: 1 }, state: ledger, save, armed, mode: 'paper',
+      venue: { ...venue, book: async () => ({ ...book(), bids: [{ price: .19, size: 30 }], asks: [{ price: ask, size: 50 }] }) } });
+  }
+  assert.equal(new Set(ledger.trades.map(t => t.id)).size, 20);
+  assert.equal(new Set(ledger.trades.map(t => t.fillPrice)).size, 20);
+  const place = (target, fakeBook) => submitTrade({ input, state: target, save, armed, mode: 'paper',
+    venue: { ...venue, book: async () => fakeBook } });
+  await assert.rejects(place(ledger, book()), /Twenty/);
+  await assert.rejects(place(state(), { ...book(), timestamp: Date.now() - 15001 }), /stale/);
+  await assert.rejects(place(state(), { ...book(), asks: [] }), /empty/);
+  await assert.rejects(place(state(), { ...book(), bids: [] }), /empty/);
+});
+
+test('fractional Kelly, strict edge, depth and calibration use independent logic', () => {
+  const settings = { ...settingsDefault, maxBet: 1000 };
+  const sized = sizedKelly({ settings, limits: { available: 1000 }, price: .5, probability: .7, rate: 0 });
+  assert.equal(sized.stake, 60);
+  assert.equal(sizedKelly({ settings, limits: { available: 1000 }, price: .5, probability: .58, rate: 0 }).eligible, false);
+  assert.equal(getFill([{ price: .8, size: 3 }, { price: .3, size: 1 }], 3, .4, 0), null);
+  const stats = researchStats([{ probability: .75, result: 1 }, { probability: .25, result: 0 }, { probability: .5, result: 'void' }]);
+  assert.deepEqual(stats, { count: 2, brier: .0625 });
+  const now = Date.now();
+  const rows = [-40, 120, -35].map(pnl => ({ mode: 'paper', status: 'settled', settledAt: now, pnl }));
+  assert.equal(risk(rows, 'paper', { ...settings, dailyLoss: 75 }, now).halted, true);
+  assert.equal(risk(rows, 'paper', settings, now).losses, 75);
+});
+
+test('5-minute rules use validated schedule and never infer missing prices; weather parses inclusive NWS ranges', () => {
+  const now = Date.now();
+  const terms = { marketType: 'ASSET_PRICE_MARKET_TYPE_UP_DOWN', horizon: '5m', windowStart: new Date(now - 120000),
+    windowEnd: new Date(now + 180000) };
+  assert.equal(isCurrentCrypto({ accepting: true, terms }, now), true);
+  assert.equal(isCurrentCrypto({ accepting: true, terms: { ...terms, horizon: '15m' } }, now), false);
+  const snap = { spot: 65520, target: 65500, up: .7, down: .31, seconds: 60 };
+  for (const name of ['btc_momentum', 'odds_favorite', 'btc_and_odds', 'btc_or_odds']) assert.equal(cryptoSignal(name, snap), 'Up');
+  assert.equal(cryptoSignal('btc_mean_revert', snap), 'Down');
+  assert.equal(cryptoSignal('contrarian', { ...snap, down: .1 }), 'Down');
+  assert.equal(cryptoSignal('resolution_sniper', { ...snap, seconds: 10, up: .98, down: .03 }), 'Up');
+  assert.equal(cryptoSignal('one_cent_sniper', { ...snap, seconds: 10, down: .01 }), 'Down');
+  for (const name of strategyNames) assert.equal(cryptoSignal(name, { ...snap, up: null }), null);
+  assert.deepEqual(weatherRange('be between -2F and 0F?'), [-2, 0]);
+  assert.deepEqual(weatherRange('be greater than or equal to 64F?'), [64, Infinity]);
+});
+
+test('signed US requests verify against the documented timestamp/method/path and map No to the Yes level', () => {
+  const seed = randomBytes(32), keyId = 'mock-key';
+  const priv = createPrivateKey({ format: 'der', type: 'pkcs8',
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]) });
+  const headers = usSigner(keyId, seed.toString('base64'), () => 1000)('POST', '/v1/orders');
+  assert.equal(headers['X-PM-Access-Key'], keyId);
+  assert.equal(verify(null, Buffer.from('1000POST/v1/orders'), createPublicKey(priv), Buffer.from(headers['X-PM-Signature'], 'base64')), true);
+  const order = usOrder({ ...input, action: 'sell', shares: 4, limit: .41, outcome: slug + ':no' });
+  assert.equal(order.intent, 'ORDER_INTENT_SELL_SHORT');
+  assert.equal(order.price.value, '0.59');
+  assert.equal(order.tif, 'TIME_IN_FORCE_FILL_OR_KILL');
+  assert.equal(usOrder({ ...input, orderType: 'limit', shares: 2, limit: .31 }).tif, 'TIME_IN_FORCE_GOOD_TILL_CANCEL');
+});
+
+test('authenticated WebSocket subscribes to book and trade frames; disconnect clears stream', () => {
+  const messages = [], sent = [];
+  const socket = { send: data => sent.push(JSON.parse(data)), close() { this.onclose(); } };
+  const m = marketUS(raw());
+  const stop = streamMarket({ socket: () => socket }, m, data => messages.push(data));
+  try {
+    socket.onopen();
+    assert.deepEqual(sent.map(s => s.subscribe.subscriptionType), ['SUBSCRIPTION_TYPE_MARKET_DATA', 'SUBSCRIPTION_TYPE_TRADE']);
+    socket.onmessage({ data: JSON.stringify({ marketData: rawBook() }) });
+    assert.equal(messages[0].books[slug + ':yes'].source, 'WS');
+    assert.equal(messages[0].books[slug + ':no'].asks[0].price, .68);
+    assert.equal(readMarketFrame(JSON.stringify({ marketData: { ...rawBook(), marketSlug: 'wrong' } }), m), null);
+    socket.onclose();
+    assert.deepEqual(messages[1], { disconnected: true });
+  } finally { stop(); }
+});
+
+test('loopback live opt-in, known fill and cash-out, cancellation, unknown order reserve, and kill switch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'us-desk-test-'));
+  const fakeSeed = randomBytes(32).toString('base64');
+  const orders = new Map(); let net = 0, unknown = false, dispatches = 0, deny = false;
+  const exchange = async (url, request) => {
+    const u = new URL(url);
+    assert.equal(u.origin, 'https://api.polymarket.us');
+    assert.equal(request.headers['X-PM-Access-Key'], 'test-only');
+    assert.match(request.headers['X-PM-Signature'], /^[\w+/]+=+$/);
+    if (u.pathname === '/v1/account/balances') return deny ? Response.json({}, { status: 403 }) : Response.json({ balances: [] });
+    if (u.pathname === '/v1/orders/open') return Response.json({ orders: [...orders.values()].filter(o => o.state === 'ORDER_STATE_NEW') });
+    if (u.pathname === '/v1/portfolio/positions') {
+      assert.equal(u.searchParams.get('market'), slug);
+      return Response.json({ positions: net ? { [slug]: { netPositionDecimal: String(net) } } : {}, eof: true });
+    }
+    if (u.pathname === '/v1/orders' && request.method === 'POST') {
+      dispatches++;
+      const sent = JSON.parse(request.body);
+      if (unknown) return Response.json({ success: true });
+      const id = String(dispatches), fill = sent.tif.includes('FILL_OR_KILL');
+      if (fill) net += sent.intent.includes('SELL') ? -sent.quantity : sent.quantity;
+      orders.set(id, { id, marketSlug: sent.marketSlug, intent: sent.intent, state: fill ? 'ORDER_STATE_FILLED' : 'ORDER_STATE_NEW',
+        cumQuantity: fill ? sent.quantity : 0, avgPx: money(sent.intent.includes('SELL') ? .32 : .35),
+        commissionNotionalTotalCollected: money(.01) });
+      return Response.json({ id, executions: [] });
+    }
+    const match = u.pathname.match(/^\/v1\/order\/(\d+)(\/cancel)?$/);
+    assert.ok(match);
+    const row = orders.get(match[1]);
+    assert.ok(row);
+    if (!match[2]) return Response.json({ order: row });
+    assert.equal(JSON.parse(request.body).marketSlug, slug);
+    row.state = 'ORDER_STATE_CANCELED';
+    return Response.json({});
+  };
+  const desk = await createUSDesk({ port: 0, dist: null, dataDir: dir, venue, keyId: 'test-only', secretKey: fakeSeed,
+    makeClient: (id, key) => usLiveClient(id, key, exchange) });
+  const server = desk.start();
+  await once(server, 'listening');
+  t.after(async () => { await desk.shutdown(); await new Promise(resolve => server.close(resolve)); await rm(dir, { force: true, recursive: true }); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const read = async () => (await fetch(base + '/api/state')).json();
+  const initial = await read();
+  const post = (path, body) => fetch(base + '/api/' + path, { method: 'POST', headers: {
+    origin: base, 'x-desk-token': initial.token, 'Content-Type': 'application/json',
+  }, body: JSON.stringify(body) });
+  assert.equal(initial.mode, 'paper');
+  assert.equal((await post('trade', { ...input, expectedMode: 'live', confirm: 'SEND LIVE ORDER' })).status, 409);
+  deny = true;
+  assert.equal((await post('mode', { confirm: 'ENABLE LIVE' })).status, 403);
+  assert.equal((await read()).mode, 'paper');
+  deny = false;
+  assert.equal((await post('mode', { confirm: 'ENABLE LIVE' })).status, 200);
+  assert.equal((await post('trade', { ...input, expectedMode: 'live' })).status, 409);
+  assert.equal(dispatches, 0);
+  const place = (extra = {}) => post('trade', { ...input, expectedMode: 'live', confirm: 'SEND LIVE ORDER', ...extra });
+  const filled = await (await place()).json();
+  assert.equal(filled.status, 'filled');
+  assert.equal(filled.fillPrice, .35);
+  assert.equal(filled.fees, .01);
+  const closed = await (await post('close', { id: filled.id, expectedMode: 'live', confirm: 'CLOSE LIVE LOT' })).json();
+  assert.equal(closed.status, 'settled');
+  assert.equal(closed.exitPrice, .32);
+  assert.equal(closed.exitFees, .01);
+  const limit = await (await place({ orderType: 'limit', limit: .3 })).json();
+  assert.equal(limit.status, 'open');
+  assert.equal((await post('kill', { confirm: 'KILL' })).status, 200);
+  assert.equal((await read()).trades.find(x => x.id === limit.id).status, 'canceled');
+  assert.equal((await post('mode', { confirm: 'ENABLE LIVE' })).status, 409);
+  assert.equal((await post('kill', { confirm: 'RESET CIRCUIT' })).status, 200);
+  assert.equal((await post('mode', { confirm: 'ENABLE LIVE' })).status, 200);
+  unknown = true;
+  assert.equal((await place()).status, 502);
+  const trapped = await read();
+  assert.equal(trapped.trades[0].status, 'unverified');
+  assert.ok(trapped.limits.reserved > 0);
+  assert.equal((await place()).status, 409);
+  assert.equal(dispatches, 4);
+});
