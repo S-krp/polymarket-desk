@@ -214,6 +214,26 @@ test('paper market fills walk the low ask first, obey limits, and book sell-side
   assert.ok(Math.abs(resting.fillPrice - .27) < 1e-10);
 });
 
+test('a reviewed order requires fresh depth within its confirmed price and total', async () => {
+  const ledger = state();
+  const submit = (review, asks, extra = {}) => submitTrade({
+    input: { ...input, review, ...extra }, state: ledger, save: async () => {}, armed: () => true, mode: 'paper',
+    venue: { ...venue, book: async (_id, ttl) => {
+      assert.equal(ttl, 0);
+      return { ...book(), asks };
+    } },
+  });
+  const review = { priceCap: .36, totalCap: 3.6988353, shares: 10 };
+  await assert.rejects(submit(review, [{ price: .37, size: 20 }]), /37¢.*review/i);
+  await assert.rejects(submit(review, [{ price: .33, size: 2 }, { price: .37, size: 20 }]), /33¢.*review/i);
+  await assert.rejects(submit(review, [{ price: .36, size: 20 }]), /36¢.*review/i);
+  assert.equal(ledger.trades.length, 0);
+  const better = await submit(review, [{ price: .32, size: 20 }]);
+  assert.equal(better.shares, 10);
+  assert.equal(better.fillPrice, .32);
+  assert.ok(better.cost < review.totalCap);
+});
+
 test('paper uses the real age of REST books, and both order and cash-out honor gateway cooldown', async t => {
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now });
@@ -445,8 +465,13 @@ test('loopback live opt-in, known fill and cash-out, cancellation, unknown order
   deny = false;
   assert.equal((await post('mode', { confirm: 'ENABLE LIVE' })).status, 200);
   assert.equal((await post('trade', { ...input, expectedMode: 'live' })).status, 409);
+  assert.equal((await post('trade', { ...input, expectedMode: 'live', confirm: 'SEND LIVE ORDER' })).status, 409);
+  const review = { shares: 10, priceCap: .36, totalCap: 3.76013 };
+  const place = (extra = {}) => post('trade', { ...input, expectedMode: 'live', confirm: 'SEND LIVE ORDER', review, ...extra });
+  const overCap = await place({ review: { ...review, totalCap: 3.6988353 } });
+  assert.equal(overCap.status, 409);
+  assert.match((await overCap.json()).error, /33¢.*review/i);
   assert.equal(dispatches, 0);
-  const place = (extra = {}) => post('trade', { ...input, expectedMode: 'live', confirm: 'SEND LIVE ORDER', ...extra });
   const filled = await (await place()).json();
   assert.equal(filled.status, 'filled');
   assert.equal(filled.fillPrice, .35);
@@ -455,7 +480,7 @@ test('loopback live opt-in, known fill and cash-out, cancellation, unknown order
   assert.equal(closed.status, 'settled');
   assert.equal(closed.exitPrice, .32);
   assert.equal(closed.exitFees, .01);
-  const limit = await (await place({ orderType: 'limit', limit: .3 })).json();
+  const limit = await (await place({ orderType: 'limit', limit: .3, review: { shares: 12, priceCap: .3, totalCap: 3.77514 } })).json();
   assert.equal(limit.status, 'open');
   assert.equal((await post('kill', { confirm: 'KILL' })).status, 200);
   assert.equal((await read()).trades.find(x => x.id === limit.id).status, 'canceled');

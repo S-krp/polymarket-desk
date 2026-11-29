@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import { once } from 'node:events';
 import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
-import { buyOrderTerms, getFill, kellyEdgeBlock, sizedKelly } from './risk.js';
+import { buyReview, kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalInputGuard, terminalStatePoll } from './terminal-state.js';
@@ -391,26 +391,24 @@ async function command(key) {
       const expectedMode = state.mode;
       if (!fresh(book, Date.now(), expectedMode)) throw new Error('Live requires an order book at most 15s old. Wait for a fresh quote.');
       const { orderType } = entry;
-      const terms = buyOrderTerms({ book, orderType, price: ref, calculate: price => sizedKelly({
+      const preview = buyReview({ book, orderType, price: ref, rate: m.rate, mode: expectedMode, calculate: price => sizedKelly({
         settings: state.settings, limits: state.limits, probability, price, rate: m.rate, budget: calc.stake,
       }) });
-      if (!(terms.shares >= Math.max(book.min, .01))) throw new Error('The ticket cannot cover the market minimum.');
-      const fill = getFill(terms.asks, terms.shares, terms.limit, m.rate);
-      if (orderType === 'market' && !fill) throw new Error('Not enough liquidity for a full fill at the checked prices.');
+      if (!preview) throw new Error('Not enough depth or budget for the market minimum.');
+      const { terms, fill, reserve, bounds } = preview;
       const review = [`Market: ${clean(m.question)}`, `Side: ${clean(outcome.name)}`,
-        `${orderType === 'limit' ? 'Limit price' : 'Market price cap (estimate)'}: ${quote(terms.limit)}`,
+        `${orderType === 'limit' ? 'Limit price' : 'Market price cap'}: ${quote(bounds.priceCap)}`,
         ...(fill ? [`Estimated contracts: ${terms.shares}`, `Estimated average fill price (VWAP): ${quote(fill.fillPrice)}`,
           `Estimated taker fee: ${cash(fill.fees, 8)}`, `Estimated total stake (incl. fee): ${cash(fill.cost, 8)}`]
-          : [`Order contracts: ${terms.shares}`, 'No full-fill estimate at this limit; the order may rest.',
-            `Maximum reserved stake (incl. fee): ${cash(terms.cost, 8)}`]),
-        `Spend cap: ${cash(calc.stake)}`,
-        'The desk rechecks a fresh book before sending. Estimates can change.'];
+          : [`Order contracts: ${terms.shares}`, 'No full-fill estimate at this limit; the order may rest.']),
+        `Confirmed total cap (incl. fee): ${cash(bounds.totalCap, 10)}`,
+        'A fresh book must fit the confirmed caps. Estimates can change.'];
       const sideName = clean(outcome.name);
-      const amount = fill ? cash(fill.cost, 8) + ' total' : cash(terms.cost, 8) + ' max';
+      const amount = cash(bounds.totalCap, 10) + (reserve ? ' max' : ' total');
       const prompt = `BUY ${sideName} @≤${quote(terms.limit)} · ${amount} · confirm? [y/N]`;
       if (!await confirmOrder(expectedMode + ' order review', review, prompt)) return;
       const confirm = expectedMode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
-      const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, slug: m.slug, outcome: outcome.id,
+      const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, review: bounds, slug: m.slug, outcome: outcome.id,
         desk: ['kelly', '', 'crypto', 'weather'][tab], expectedMode, event: weatherSlug, confirm });
       notice = 'Order ' + row.status + (row.fillPrice != null ? ' · ' + quote(row.fillPrice) + ' · fee ' + cash(row.fees, 8) : '');
     } else if (key === 'n' && tab === 1) {

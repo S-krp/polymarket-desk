@@ -17,6 +17,11 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   if (!['kelly', 'crypto', 'weather'].includes(desk)) throw fail('This desk does not take orders.');
   const orderType = input.orderType ?? (desk === 'kelly' ? 'limit' : 'market');
   if (!['market', 'limit'].includes(orderType)) throw fail('Choose a market or limit order.');
+  const review = input.review == null ? null : {
+    priceCap: number(input.review.priceCap, 'Reviewed price cap', .001, .999),
+    totalCap: number(input.review.totalCap, 'Reviewed total cap', .00001, 1000000),
+    shares: number(input.review.shares, 'Reviewed contracts', .01, 1000000000),
+  };
   venue.assertGatewayReady?.();
   const m = await venue.bySlug(slug);
   if (!m.accepting) throw fail('This market is not accepting orders.');
@@ -48,6 +53,11 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   const b = await venue.book(outcome.id, 0, m);
   assertBook(b, mode);
   const topAsk = b.asks.reduce((best, level) => Math.min(best, level.price), Infinity);
+  const reviewChanged = () => {
+    const prices = `Fresh best ask: ${Number((100 * topAsk).toFixed(6))}¢`;
+    return fail(`${prices}. The order no longer fits the confirmed terms; review again.`, 409);
+  };
+  if (review && orderType === 'market' && topAsk > review.priceCap) throw reviewChanged();
   let matchesStrategy = () => true;
   if (strategy) {
     const { rule, reference } = strategy;
@@ -66,7 +76,9 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   const budget = input.budget == null ? undefined : number(input.budget, 'Maximum spend', 0.01, 1000000);
   const calculate = price => sizedKelly({ settings: state.settings, limits, budget, probability, price, rate: m.rate });
   const price = number(orderType === 'limit' ? input.limit : topAsk, 'Price', 0.001, 0.999);
-  const { asks, limit, calc, shares, cost } = buyOrderTerms({ book: b, orderType, price, calculate, matchesStrategy });
+  const { asks, limit, calc, shares, cost } = buyOrderTerms({ book: b, orderType, price, calculate,
+    matchesStrategy: level => (!review || level <= review.priceCap) && matchesStrategy(level), maxShares: review?.shares });
+  if (review && (limit > review.priceCap || shares !== review.shares)) throw reviewChanged();
   if (!(b.tick > 0) || Math.abs(limit / b.tick - Math.round(limit / b.tick)) > 1e-7 || !Number.isFinite(b.min)) {
     throw fail(`Price must follow the market tick (${b.tick}).`);
   }
@@ -79,6 +91,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
     stopLoss: input.stopLoss == null ? null : number(input.stopLoss, 'Stop loss (%)', .01, 100) };
   checkRisk(state.trades, trade, state.settings);
   const fill = getFill(asks, shares, limit, m.rate);
+  if (review && (mode === 'live' || orderType === 'limit' ? cost : fill?.cost ?? Infinity) > review.totalCap + 1e-10) throw reviewChanged();
   if (orderType === 'market' && !fill) throw fail('Not enough liquidity at the checked prices. Try a smaller bet.');
   if (desk === 'crypto' && Date.now() >= Date.parse(m.terms.windowEnd) - 3000) {
     throw fail('The market window is closing; the order was not sent.', 409);

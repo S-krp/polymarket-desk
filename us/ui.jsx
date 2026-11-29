@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { kellyEdgeBlock, sizedKelly, settingsDefault } from './risk.js';
+import { buyReview, kellyEdgeBlock, sizedKelly, settingsDefault } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import './ui.css';
@@ -111,6 +111,15 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
     ? sizedKelly({ settings: state.settings, limits: state.limits, price: entry, rate: market?.rate,
       bankroll: bank === '' ? undefined : Number(bank), budget: stakeCap, probability }) : {};
   const edgeBlock = kellyEdgeBlock(calc, state.settings.edge);
+  const preview = trading && q?.bids.length && ask && calc.eligible && calc.stake > 0
+    ? buyReview({ book: q, orderType, price: entry, rate: market.rate, mode: state.mode, calculate: price => sizedKelly({
+      settings: state.settings, limits: state.limits, probability, price, rate: market.rate, budget: calc.stake,
+    }) }) : null;
+  const bounds = preview?.bounds;
+  const side = market?.outcomes.find(item => item.id === outcome)?.name;
+  const phrase = state.mode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
+  const summary = bounds
+    ? `${bounds.shares} contracts · price cap ${price(bounds.priceCap)} · total cap ${usd(bounds.totalCap, 10)} incl. fee` : '';
   return <Box title={trading ? 'Order ticket' : 'Thesis sizing'} tag="FEE-ADJUSTED">
     <div className="fields">
       {trading && <Field label="Type"><select value={orderType} onChange={e => setOrder(e.target.value)}><option value="limit">Limit</option><option value="market">Market</option></select></Field>}
@@ -130,10 +139,11 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
       {!edgeBlock && <Stat label="Capped stake">{usd(calc.stake)}</Stat>}</div>
     {edgeBlock && <Msg>No suggestion · {edgeBlock}</Msg>}
     {trading && tooOldForLive && <Msg>Live requires an order book at most 15s old. Wait for a fresh quote.</Msg>}
-    {trading && <button className="primary" disabled={!market?.accepting || !outcome || !q?.bids.length || !ask || !calc.eligible || !(calc.stake > 0) || state.killed || tooOldForLive || state.quoteBlocked}
+    {summary && <p>{summary}</p>}
+    {trading && <button className="primary" disabled={!market?.accepting || !outcome || !bounds || state.killed || tooOldForLive || state.quoteBlocked}
       onClick={() => act('/trade', { desk, slug: market.slug, outcome, event,
-        probability, orderType, limit: entry, budget: calc.stake, takeProfit: take === '' ? null : Number(take), stopLoss: stop === '' ? null : Number(stop),
-        expectedMode: state.mode, confirm: 'SEND LIVE ORDER' }, state.mode === 'live' ? 'SEND LIVE ORDER' : null)}>Review & place {orderType === 'market' ? 'market' : 'limit'}</button>}
+        probability, orderType, limit: entry, budget: calc.stake, review: bounds, takeProfit: take === '' ? null : Number(take), stopLoss: stop === '' ? null : Number(stop),
+        expectedMode: state.mode, confirm: phrase }, phrase, `${market.question}\nSide: ${side}\n${summary}`)}>Review & place {orderType === 'market' ? 'market' : 'limit'}</button>}
   </Box>;
 }
 
@@ -298,10 +308,10 @@ function App() {
   const retryAt = Math.max(executionRetryAt, current.gatewayRetryAt ?? 0);
   const state = { ...current, quoteBlocked: retryAt > now };
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(timer); }, []);
-  async function act(path, body, phrase) {
+  async function act(path, body, phrase, details) {
     if (!state.token || (busy && path !== '/kill')) return null;
     if ((path === '/trade' || path === '/close') && retryAt > Date.now()) return null;
-    if (phrase && window.prompt('Type ' + phrase + ' to confirm:') !== phrase) return null;
+    if (phrase && window.prompt((details ? details + '\n\n' : '') + 'Type ' + phrase + ' to confirm:') !== phrase) return null;
     setBusy(true);
     try {
       const result = await api(path, body, state.token);

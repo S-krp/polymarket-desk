@@ -16,7 +16,7 @@ export function kellyEdgeBlock(calc, threshold) {
   return `net edge ${net} ${Number(net) < Number(gate) ? '<' : '≤'} ${gate}`;
 }
 
-export function buyOrderTerms({ book, orderType, price, calculate, matchesStrategy = () => true }) {
+export function buyOrderTerms({ book, orderType, price, calculate, matchesStrategy = () => true, maxShares = Infinity }) {
   const asks = [...book.asks].sort((a, b) => a.price - b.price);
   let limit = price;
   let availableDepth = Infinity;
@@ -28,7 +28,7 @@ export function buyOrderTerms({ book, orderType, price, calculate, matchesStrate
       if (!candidate.eligible || candidate.stake < book.min * candidate.cost) break;
       availableDepth += level.size;
       limit = level.price;
-      if (availableDepth >= candidate.stake / candidate.cost) break;
+      if (availableDepth >= Math.min(maxShares, candidate.stake / candidate.cost)) break;
     }
   }
   const calc = calculate(limit);
@@ -37,10 +37,20 @@ export function buyOrderTerms({ book, orderType, price, calculate, matchesStrate
   const quantity = units => Number((units * step).toFixed(10));
   const fee = shares => Math.ceil(shares * calc.fee * 1e5) / 1e5;
   const cost = shares => shares * limit + fee(shares);
-  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth) / step + 1e-9);
+  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth, maxShares) / step + 1e-9);
   while (units > 0 && cost(quantity(units)) > calc.stake) units--;
   const shares = quantity(units);
   return { asks, limit, calc, shares, fee: fee(shares), cost: cost(shares) };
+}
+
+export function buyReview({ book, orderType, price, calculate, rate, mode }) {
+  const terms = buyOrderTerms({ book, orderType, price, calculate });
+  if (!(terms.shares >= Math.max(book.min, .01))) return null;
+  const fill = getFill(terms.asks, terms.shares, terms.limit, rate);
+  if (orderType === 'market' && !fill) return null;
+  const reserve = mode === 'live' || orderType === 'limit';
+  const totalCap = Number((reserve ? terms.cost : fill.cost).toFixed(10));
+  return { terms, fill, reserve, bounds: { shares: terms.shares, priceCap: terms.limit, totalCap } };
 }
 
 export function checkRisk(trades, trade, settings) {

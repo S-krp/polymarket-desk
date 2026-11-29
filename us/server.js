@@ -241,6 +241,7 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
   }, input => { if (input.confirm === 'PAPER') disarm(); });
   post('/trade', input => {
     if (input.expectedMode !== mode() || (armedLive && input.confirm !== 'SEND LIVE ORDER')) throw fail('Review execution mode and confirm.', 409);
+    if (!input.review) throw fail('Review the order price and total before placing it.', 409);
     return place({ ...input, automated: false });
   });
   post('/close', async ({ id, expectedMode, confirm }) => {
