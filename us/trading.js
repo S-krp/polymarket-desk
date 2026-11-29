@@ -1,19 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { fail, isPending, number, risk } from '../desk.js';
-import { checkRisk, getFill, sizedKelly } from './risk.js';
+import { bookAgeLabel, bookAgeLimit, freshBook } from './feed.js';
+import { buyOrderTerms, checkRisk, getFill, sizedKelly } from './risk.js';
 import * as markets from './markets.js';
+import { cryptoSignal, orderBookImbalance } from './strategies.js';
 import { weatherDesk } from './weather.js';
 
-export function assertBook(b) {
+export function assertBook(b, mode) {
   if (!b?.tradable || !b.bids.length || !b.asks.length) throw fail('The order book is closed or one side is empty.', 409);
-  if (!Number.isFinite(b.timestamp) || Math.abs(Date.now() - b.timestamp) > 15000) throw fail('The order-book snapshot is stale.', 409);
+  if (!freshBook(b, Date.now(), mode))
+    throw fail(`The order-book snapshot is stale (${bookAgeLabel(b)}; ${bookAgeLimit(b, mode) / 1000}s maximum${mode === 'live' ? ' for live trading' : ''}). No order sent.`, 409);
 }
 
-export async function submitTrade({ state, save, service, walletAddress, input, mode, armed, venue = markets, forecast = weatherDesk }) {
+export async function submitTrade({ state, save, service, walletAddress, input, mode, armed, venue = markets, forecast = weatherDesk, strategy }) {
   const { desk, slug } = input;
   if (!['kelly', 'crypto', 'weather'].includes(desk)) throw fail('This desk does not take orders.');
   const orderType = input.orderType ?? (desk === 'kelly' ? 'limit' : 'market');
   if (!['market', 'limit'].includes(orderType)) throw fail('Choose a market or limit order.');
+  const review = input.review == null ? null : {
+    priceCap: number(input.review.priceCap, 'Reviewed price cap', .001, .999),
+    totalCap: number(input.review.totalCap, 'Reviewed total cap', .00001, 1000000),
+    shares: number(input.review.shares, 'Reviewed contracts', .01, 1000000000),
+  };
+  venue.assertGatewayReady?.();
   const m = await venue.bySlug(slug);
   if (!m.accepting) throw fail('This market is not accepting orders.');
   if (desk === 'crypto' && !venue.isCurrentCrypto(m)) throw fail('This is not the current 5-minute window.');
@@ -42,43 +51,47 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
     await verifyLots(state.trades, { slug, outcome: outcome.id }, service);
   }
   const b = await venue.book(outcome.id, 0, m);
-  assertBook(b);
-  const asks = [...b.asks].sort((a, b) => a.price - b.price);
-  const topAsk = asks[0].price;
+  assertBook(b, mode);
+  const topAsk = b.asks.reduce((best, level) => Math.min(best, level.price), Infinity);
+  const reviewChanged = () => {
+    const prices = `Fresh best ask: ${Number((100 * topAsk).toFixed(6))}¢`;
+    return fail(`${prices}. The order no longer fits the confirmed terms; review again.`, 409);
+  };
+  if (review && orderType === 'market' && topAsk > review.priceCap) throw reviewChanged();
+  let matchesStrategy = () => true;
+  if (strategy) {
+    const { rule, reference } = strategy;
+    const now = Date.now();
+    const up = outcome.name === 'Up';
+    const opposite = Number((1 - b.bids[0].price).toFixed(10));
+    const imbalance = orderBookImbalance(b);
+    const spot = Math.abs(now - reference.spotTime) <= 20000 ? reference.spot : null;
+    const seconds = (Date.parse(m.terms.windowEnd) - now) / 1000;
+    matchesStrategy = price => cryptoSignal(rule.strategy, { spot, target: reference.target, seconds,
+      up: up ? price : opposite, down: up ? opposite : price,
+      imbalance: imbalance == null ? null : up ? imbalance : -imbalance }, rule) === outcome.name;
+    if (!matchesStrategy(topAsk)) throw fail('Fresh executable price no longer meets the strategy entry rules.', 409);
+  }
   const limits = risk(state.trades, mode, state.settings);
   const budget = input.budget == null ? undefined : number(input.budget, 'Maximum spend', 0.01, 1000000);
   const calculate = price => sizedKelly({ settings: state.settings, limits, budget, probability, price, rate: m.rate });
-  let limit = number(orderType === 'limit' ? input.limit : topAsk, 'Price', 0.001, 0.999);
-  let availableDepth = Infinity;
-  if (orderType === 'market') {
-    availableDepth = 0;
-    for (const level of asks) {
-      const candidate = calculate(level.price);
-      if (!candidate.eligible || candidate.stake < b.min * candidate.cost) break;
-      availableDepth += level.size;
-      limit = level.price;
-      if (availableDepth >= candidate.stake / candidate.cost) break;
-    }
-  }
+  const price = number(orderType === 'limit' ? input.limit : topAsk, 'Price', 0.001, 0.999);
+  const { asks, limit, calc, shares, cost } = buyOrderTerms({ book: b, orderType, price, calculate,
+    matchesStrategy: level => (!review || level <= review.priceCap) && matchesStrategy(level), maxShares: review?.shares });
+  if (review && (limit > review.priceCap || shares !== review.shares)) throw reviewChanged();
   if (!(b.tick > 0) || Math.abs(limit / b.tick - Math.round(limit / b.tick)) > 1e-7 || !Number.isFinite(b.min)) {
     throw fail(`Price must follow the market tick (${b.tick}).`);
   }
-  const calc = calculate(limit);
   if (!calc.eligible) throw fail('The fee-adjusted edge must strictly exceed your threshold.');
-  const maxCost = shares => shares * limit + Math.ceil(shares * calc.fee * 1e5) / 1e5;
-  const step = b.step ?? .01;
-  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth) / step + 1e-9);
-  const quantity = units => Number((units * step).toFixed(10));
-  while (units > 0 && maxCost(quantity(units)) > calc.stake) units--;
-  const shares = quantity(units);
   if (shares < Math.max(b.min, .01)) throw fail(limits.halted ? 'Daily loss limit reached. Trading halted.' : `The permitted stake is below the market minimum of ${b.min} shares.`, 409);
   const trade = { id: randomUUID(), desk, mode, slug, condition: m.condition, question: m.question, outcome: outcome.id, side: outcome.name, created: Date.now(),
-    end: m.end, rate: m.rate, limit, probability, shares, cost: maxCost(shares), status: mode === 'paper' ? 'open' : 'submitting',
+    end: m.end, rate: m.rate, limit, probability, shares, cost, status: mode === 'paper' ? 'open' : 'submitting',
     automated: !!input.automated, orderType,
     takeProfit: input.takeProfit == null ? null : number(input.takeProfit, 'Take profit (%)', .01, 10000),
     stopLoss: input.stopLoss == null ? null : number(input.stopLoss, 'Stop loss (%)', .01, 100) };
   checkRisk(state.trades, trade, state.settings);
   const fill = getFill(asks, shares, limit, m.rate);
+  if (review && (mode === 'live' || orderType === 'limit' ? cost : fill?.cost ?? Infinity) > review.totalCap + 1e-10) throw reviewChanged();
   if (orderType === 'market' && !fill) throw fail('Not enough liquidity at the checked prices. Try a smaller bet.');
   if (desk === 'crypto' && Date.now() >= Date.parse(m.terms.windowEnd) - 3000) {
     throw fail('The market window is closing; the order was not sent.', 409);
@@ -161,7 +174,7 @@ export async function refreshTrade(trade, service, venue = markets) {
     if (market.closed) { trade.status = 'expired'; return; }
     if (!market.accepting || (trade.desk === 'crypto' && !venue.isCurrentCrypto(market))) return;
     const b = await venue.book(trade.outcome, 0, market);
-    assertBook(b);
+    assertBook(b, trade.mode);
     const fill = getFill(b.asks, trade.shares, trade.limit, trade.rate);
     if (fill && fill.cost <= trade.cost) Object.assign(trade, fill, { status: 'filled', filledAt: Date.now() });
   }
@@ -209,6 +222,7 @@ async function refreshExit(trade, service) {
 
 export async function closeTrade({ trade, trades, save, service, armed, venue = markets, automatic = false }) {
   if (trade.status !== 'filled' || trade.exit) throw fail('No available position with this ID.', 404);
+  venue.assertGatewayReady?.();
   const market = await venue.bySlug(trade.slug);
   if (!market.accepting || market.rate == null) throw fail('This market is not accepting cash-outs.', 409);
   if (trade.mode === 'live') {
@@ -218,7 +232,7 @@ export async function closeTrade({ trade, trades, save, service, armed, venue = 
     await verifyLots(trades, trade, service);
   }
   const b = await venue.book(trade.outcome, 0, market);
-  assertBook(b);
+  assertBook(b, trade.mode);
   const fill = getFill(b.bids, trade.shares, .001, market.rate, 'sell');
   if (!fill) throw fail('Insufficient bid depth to close this lot.', 409);
   const payout = fill.subtotal - fill.fees;

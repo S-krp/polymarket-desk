@@ -1,6 +1,6 @@
 import { fail } from '../desk.js';
 import { modelMaxima } from '../weather.js';
-import { book, event, events, json, marketUS } from './markets.js';
+import { displayBook, event, events, json, marketUS } from './markets.js';
 
 const stations = {
   KNYC: [40.779, -73.969, 'America/New_York'],
@@ -24,7 +24,7 @@ export async function weatherEvents() {
     && e.markets?.some(m => m.status === 'MARKET_STATUS_OPEN')).map(e => ({ slug: e.slug, title: e.title }));
 }
 
-export async function weatherDesk(slug) {
+export async function weatherDesk(slug, { display = false, selected } = {}) {
   const date = slug?.match(/^temp-[a-z]+high-(\d{4}-\d{2}-\d{2})$/)?.[1];
   if (!date) throw fail('Select a documented US daily high event.');
   const raw = await event(slug);
@@ -44,13 +44,17 @@ export async function weatherDesk(slug) {
   })}`, 600000);
   const maxima = modelMaxima(forecast.hourly, date);
   if (maxima.length < 10) throw fail('Not enough complete GFS ensemble members.', 502);
-  const buckets = await Promise.all(raw.markets.map(async (item, i) => {
+  const buckets = raw.markets.map((item, i) => {
     const market = marketUS(item);
     const outcome = market.outcomes.find(o => o.id.endsWith(':yes'))?.id;
     const [lo, hi] = ranges[i];
-    const quote = outcome && market.accepting ? await book(outcome, 1500, market).catch(() => null) : null;
     const label = lo === -Infinity ? `≤ ${hi}°F` : hi === Infinity ? `≥ ${lo}°F` : `${lo}–${hi}°F`;
-    return { label, market, outcome, probability: maxima.filter(n => n >= lo && n <= hi).length / maxima.length, quote };
-  }));
+    return { label, market, outcome, probability: maxima.filter(n => n >= lo && n <= hi).length / maxima.length };
+  });
+  const bucket = display && (buckets.find(b => b.outcome === selected) ?? buckets[0]);
+  if (bucket?.outcome && bucket.market.accepting) {
+    const { book, bookIssue } = await displayBook(bucket.outcome, bucket.market);
+    Object.assign(bucket, { quote: book, bookIssue });
+  }
   return { slug, title: raw.title, station, date, members: maxima.length, buckets };
 }

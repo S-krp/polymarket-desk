@@ -4,10 +4,53 @@ export const settingsDefault = { bankroll: 1000, edge: 8, maxBet: 25, dailyLoss:
 
 export function sizedKelly({ settings, limits, bankroll = settings.bankroll, budget = Infinity, probability, price, rate }) {
   const calc = kelly({ bankroll, probability, price, rate, edge: settings.edge });
-  if (calc.stake == null) return calc;
+  if (!calc.eligible) return { ...calc, stake: null };
   const fractional = Math.floor(calc.stake * (settings.kellyFraction ?? .15) * 100 + 1e-9);
   const hard = Math.floor(Math.min(settings.bankroll, bankroll, settings.maxBet, limits?.available ?? 0, budget) * 100);
   return { ...calc, stake: Math.max(0, Math.min(fractional, hard)) / 100 };
+}
+
+export function kellyEdgeBlock(calc, threshold) {
+  if (calc.eligible || !Number.isFinite(calc.net) || !Number.isFinite(threshold)) return null;
+  const net = (100 * calc.net).toFixed(2), gate = threshold.toFixed(2);
+  return `net edge ${net} ${Number(net) < Number(gate) ? '<' : '≤'} ${gate}`;
+}
+
+export function buyOrderTerms({ book, orderType, price, calculate, matchesStrategy = () => true, maxShares = Infinity }) {
+  const asks = [...book.asks].sort((a, b) => a.price - b.price);
+  let limit = price;
+  let availableDepth = Infinity;
+  if (orderType === 'market') {
+    availableDepth = 0;
+    for (const level of asks) {
+      if (!matchesStrategy(level.price)) break;
+      const candidate = calculate(level.price);
+      if (!candidate.eligible || candidate.stake < book.min * candidate.cost) break;
+      availableDepth += level.size;
+      limit = level.price;
+      if (availableDepth >= Math.min(maxShares, candidate.stake / candidate.cost)) break;
+    }
+  }
+  const calc = calculate(limit);
+  if (!calc.eligible) return { asks, limit, calc };
+  const step = book.step ?? .01;
+  const quantity = units => Number((units * step).toFixed(10));
+  const fee = shares => Math.ceil(shares * calc.fee * 1e5) / 1e5;
+  const cost = shares => shares * limit + fee(shares);
+  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth, maxShares) / step + 1e-9);
+  while (units > 0 && cost(quantity(units)) > calc.stake) units--;
+  const shares = quantity(units);
+  return { asks, limit, calc, shares, fee: fee(shares), cost: cost(shares) };
+}
+
+export function buyReview({ book, orderType, price, calculate, rate, mode }) {
+  const terms = buyOrderTerms({ book, orderType, price, calculate });
+  if (!(terms.shares >= Math.max(book.min, .01))) return null;
+  const fill = getFill(terms.asks, terms.shares, terms.limit, rate);
+  if (orderType === 'market' && !fill) return null;
+  const reserve = mode === 'live' || orderType === 'limit';
+  const totalCap = Number((reserve ? terms.cost : fill.cost).toFixed(10));
+  return { terms, fill, reserve, bounds: { shares: terms.shares, priceCap: terms.limit, totalCap } };
 }
 
 export function checkRisk(trades, trade, settings) {
