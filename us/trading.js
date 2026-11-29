@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { fail, isPending, number, risk } from '../desk.js';
 import { checkRisk, getFill, sizedKelly } from './risk.js';
 import * as markets from './markets.js';
+import { cryptoSignal, orderBookImbalance } from './strategies.js';
 import { weatherDesk } from './weather.js';
 
 export function assertBook(b) {
@@ -9,7 +10,7 @@ export function assertBook(b) {
   if (!Number.isFinite(b.timestamp) || Math.abs(Date.now() - b.timestamp) > 15000) throw fail('The order-book snapshot is stale.', 409);
 }
 
-export async function submitTrade({ state, save, service, walletAddress, input, mode, armed, venue = markets, forecast = weatherDesk }) {
+export async function submitTrade({ state, save, service, walletAddress, input, mode, armed, venue = markets, forecast = weatherDesk, strategy }) {
   const { desk, slug } = input;
   if (!['kelly', 'crypto', 'weather'].includes(desk)) throw fail('This desk does not take orders.');
   const orderType = input.orderType ?? (desk === 'kelly' ? 'limit' : 'market');
@@ -45,6 +46,20 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   assertBook(b);
   const asks = [...b.asks].sort((a, b) => a.price - b.price);
   const topAsk = asks[0].price;
+  let matchesStrategy = () => true;
+  if (strategy) {
+    const { rule, reference } = strategy;
+    const now = Date.now();
+    const up = outcome.name === 'Up';
+    const opposite = Number((1 - b.bids[0].price).toFixed(10));
+    const imbalance = orderBookImbalance(b);
+    const spot = Math.abs(now - reference.spotTime) <= 20000 ? reference.spot : null;
+    const seconds = (Date.parse(m.terms.windowEnd) - now) / 1000;
+    matchesStrategy = price => cryptoSignal(rule.strategy, { spot, target: reference.target, seconds,
+      up: up ? price : opposite, down: up ? opposite : price,
+      imbalance: imbalance == null ? null : up ? imbalance : -imbalance }, rule) === outcome.name;
+    if (!matchesStrategy(topAsk)) throw fail('Fresh executable price no longer meets the strategy entry rules.', 409);
+  }
   const limits = risk(state.trades, mode, state.settings);
   const budget = input.budget == null ? undefined : number(input.budget, 'Maximum spend', 0.01, 1000000);
   const calculate = price => sizedKelly({ settings: state.settings, limits, budget, probability, price, rate: m.rate });
@@ -53,6 +68,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   if (orderType === 'market') {
     availableDepth = 0;
     for (const level of asks) {
+      if (!matchesStrategy(level.price)) break;
       const candidate = calculate(level.price);
       if (!candidate.eligible || candidate.stake < b.min * candidate.cost) break;
       availableDepth += level.size;

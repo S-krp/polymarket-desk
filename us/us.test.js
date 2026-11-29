@@ -190,6 +190,53 @@ test('5-minute rules use validated schedule and never infer missing prices; weat
   assert.deepEqual(weatherRange('be greater than or equal to 64F?'), [64, Infinity]);
 });
 
+test('automation revalidates every executable level against the strategy after fetching the uncached book', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'us-auto-test-'));
+  const expires = Date.now() + 25000;
+  const market = marketUS({ ...raw(), assetPriceTerms: { marketType: 'ASSET_PRICE_MARKET_TYPE_UP_DOWN', horizon: '5m',
+    windowStart: new Date(expires - 300000).toISOString(), windowEnd: new Date(expires).toISOString() } });
+  let shown = .01, live = [[.02, 500]], requests = 0;
+  const fixtureBook = (asks, bid) => ({ ...book(), bids: [{ price: bid, size: 500 }],
+    asks: asks.map(([price, size]) => ({ price, size })) });
+  let upBid = .009;
+  const desk = await createUSDesk({ port: 0, dist: null, dataDir: dir, keyId: undefined, secretKey: undefined, venue: {
+    ...venue, bySlug: async () => market, isCurrentCrypto,
+    cryptoDesk: async () => ({ market, end: market.terms.windowEnd, target: 100, spot: 120, spotTime: Date.now(),
+      books: [fixtureBook([[shown, 500]], upBid), fixtureBook([[1 - upBid, 500]], 1 - shown)] }),
+    book: async (outcome, ttl) => {
+      assert.equal(outcome, slug + ':yes');
+      assert.equal(ttl, 0);
+      requests++;
+      return fixtureBook(live, upBid);
+    },
+  } });
+  const server = desk.start();
+  await once(server, 'listening');
+  t.after(async () => { await desk.shutdown(); await new Promise(resolve => server.close(resolve)); await rm(dir, { force: true, recursive: true }); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const read = async () => (await fetch(base + '/api/state')).json();
+  const { token } = await read();
+  const run = async (strategy, probability = .99) => {
+    const res = await fetch(base + '/api/automation', { method: 'POST', headers: {
+      origin: base, 'x-desk-token': token, 'Content-Type': 'application/json',
+    }, body: JSON.stringify({ confirm: 'ARM PAPER', asset: 'BTC', strategy, probability, budget: 3,
+      minSeconds: 3, maxSeconds: 30, takeProfit: 10000, stopLoss: 100 }) });
+    assert.equal(res.status, 200);
+    await desk.tick();
+    return read();
+  };
+  const moved = await run('one_cent_sniper');
+  assert.equal(requests, 1);
+  assert.equal(moved.trades.length, 0, 'cached 1¢ must not authorize buying a fresh 2¢ ask');
+  live = [[.01, 10], [.02, 500]];
+  const capped = await run('one_cent_sniper');
+  assert.equal(capped.trades[0].shares, 10);
+  assert.equal(capped.trades[0].limit, .01);
+  shown = .66; upBid = .58; live = [[.64, 500]];
+  const noFavorite = await run('odds_favorite');
+  assert.equal(noFavorite.trades.length, 1, 'a fresh price below the favorite threshold must not place another order');
+});
+
 test('signed US requests verify against the documented timestamp/method/path and map No to the Yes level', () => {
   const seed = randomBytes(32), keyId = 'mock-key';
   const priv = createPrivateKey({ format: 'der', type: 'pkcs8',

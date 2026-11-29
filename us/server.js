@@ -63,14 +63,14 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
     await save();
   }
   const currentRisk = () => risk(state.trades, mode(), state.settings);
-  async function place(input, rule) {
+  async function place(input, rule, reference) {
     const initial = epoch, requested = mode();
     if (state.killed || currentRisk().halted) throw fail('Circuit is open: new orders are disabled.', 409);
     if (requested === 'live' && pendingLive().some(t => t.status === 'unverified' || t.status === 'submitting' || t.exit?.unverified)) {
       throw fail('Reconcile ambiguous live submissions before sending another order.', 409);
     }
     return submitTrade({ input, state, save, mode: requested, service: requested === 'live' ? authenticated() : undefined,
-      walletAddress: keyId, venue, forecast: forecasts,
+      walletAddress: keyId, venue, forecast: forecasts, strategy: rule ? { rule, reference } : null,
       armed: () => epoch === initial && requested === mode() && !state.killed && (!rule || automation === rule) });
   }
   async function close(row, automatic = false) {
@@ -104,7 +104,7 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
       if (!side) { rule.message = 'No entry signal inside the current window.'; return; }
       const outcome = feed.market?.outcomes.find(o => o.name === side);
       if (!outcome || automation !== rule) return;
-      await place({ ...rule, desk: 'crypto', orderType: 'market', slug: feed.market.slug, outcome: outcome.id, automated: true }, rule);
+      await place({ ...rule, desk: 'crypto', orderType: 'market', slug: feed.market.slug, outcome: outcome.id, automated: true }, rule, feed);
       rule.message = side + ' order recorded.';
     } catch (error) { rule.message = error.status ? error.message : 'Feed unavailable; no new entry.'; }
   }
