@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import { once } from 'node:events';
 import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
-import { sizedKelly } from './risk.js';
+import { kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
@@ -196,14 +196,18 @@ function render() {
     const bookStatus = bid == null || ask == null
       ? feedMessage(issue, now) ?? (snapshot ? 'Book stale, closed, or one side empty.' : 'No fresh quote. Execution blocked.') : null;
     const bookTime = book ? book.source + ' · ' + bookAgeLabel(book, now) + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA';
+    const cap = [metric('CAP', cash(calc.stake), 'violet'), metric('FEE/SH', quote(calc.fee), 'amber')].join('  ');
+    const edgeBlock = kellyEdgeBlock(calc, state?.settings.edge);
+    const noSuggestion = edgeBlock ? 'No suggestion · ' + edgeBlock : null;
     if (height < 22) {
       rows.push(paint(clean(marketLabel), 'cyan'), sideLabel + '  ' + paint(bookTime, 'soft'), bbo);
       if (bookStatus?.includes(', retrying') && columns(bookStatus) > width) {
         const [reason, retry] = bookStatus.split(', ');
         rows.push(paint(reason + ',', 'amber'), paint(retry, 'amber'));
       } else if (bookStatus) rows.push(paint(bookStatus, 'amber'));
-      appendTicket([metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('CAP', cash(calc.stake), 'violet')
-        + '  ' + metric('FEE/SH', quote(calc.fee), 'amber')], false, [clean(marketLabel), sideLabel]);
+      appendTicket([metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), cap,
+        ...(noSuggestion ? (columns(noSuggestion) <= width ? [noSuggestion] : ['No suggestion', edgeBlock])
+          .map(line => paint(line, 'amber')) : [])], false, [clean(marketLabel), sideLabel]);
       if (tab === 2) rows.push(metric(asset + ' LEFT', clockLeft, 'amber') + '  ' + meter(timeLeft / 300, 6, 'violet')
         + '  ' + metric('NEXT', clock(crypto?.nextStart), 'cyan'),
       flash('INDEX', cash(spot), ticks.spot, 'cyan') + '  ' + paint('@ ' + clock(spot == null ? null : crypto?.spotTime), 'soft'),
@@ -224,7 +228,7 @@ function render() {
     box(tabs[tab] + ' / MARKET', marketLines);
     appendTicket([[metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('P', pct(probability)),
       metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
-    [metric('CAP', cash(calc.stake)), metric('FEE/SH', quote(calc.fee), 'amber')].join('  '),
+    cap, ...(noSuggestion ? [paint(noSuggestion, 'amber')] : []),
     ...(!compact ? [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet')] : [])],
     true, [clean(marketLabel), sideLabel]);
     if (tab === 2 && !short) rows.push(metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '

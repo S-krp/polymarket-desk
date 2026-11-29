@@ -9,7 +9,7 @@ import { risk } from '../desk.js';
 import { bookAgeLabel, freshBook } from './feed.js';
 import { usLiveClient, usOrder, usSigner } from './live.js';
 import { assertGatewayReady, book as usBook, cryptoDesk, displayBook, isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
-import { getFill, researchStats, settingsDefault, sizedKelly } from './risk.js';
+import { getFill, kellyEdgeBlock, researchStats, settingsDefault, sizedKelly } from './risk.js';
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
@@ -240,6 +240,20 @@ test('fractional Kelly, strict edge, depth and calibration use independent logic
   const rows = [-40, 120, -35].map(pnl => ({ mode: 'paper', status: 'settled', settledAt: now, pnl }));
   assert.equal(risk(rows, 'paper', { ...settings, dailyLoss: 75 }, now).halted, true);
   assert.equal(risk(rows, 'paper', settings, now).losses, 75);
+});
+
+test('Kelly does not suggest a stake unless net edge strictly clears the gate', () => {
+  const args = { settings: settingsDefault, limits: { available: 1000 }, price: .50, rate: .0695 };
+  const below = sizedKelly({ ...args, probability: .59 });
+  assert.equal((100 * below.raw).toFixed(2), '9.00');
+  assert.equal(below.stake, null);
+  assert.equal(kellyEdgeBlock(below, 8), 'net edge 7.26 < 8.00');
+  const tied = sizedKelly({ ...args, rate: 0, probability: .58 });
+  assert.equal(tied.stake, null);
+  assert.equal(kellyEdgeBlock(tied, 8), 'net edge 8.00 ≤ 8.00');
+  const above = sizedKelly({ ...args, probability: .60 });
+  assert.ok(above.stake > 0);
+  assert.equal(kellyEdgeBlock(above, 8), null);
 });
 
 test('5-minute rules use validated schedule and never infer missing prices; weather parses inclusive NWS ranges', () => {

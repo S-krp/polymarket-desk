@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { sizedKelly, settingsDefault } from './risk.js';
+import { kellyEdgeBlock, sizedKelly, settingsDefault } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import './ui.css';
@@ -110,6 +110,7 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
   const calc = entry > 0 && entry < 1 && probability >= 0 && probability <= 1
     ? sizedKelly({ settings: state.settings, limits: state.limits, price: entry, rate: market?.rate,
       bankroll: bank === '' ? undefined : Number(bank), budget: stakeCap, probability }) : {};
+  const edgeBlock = kellyEdgeBlock(calc, state.settings.edge);
   return <Box title={trading ? 'Order ticket' : 'Thesis sizing'} tag="FEE-ADJUSTED">
     <div className="fields">
       {trading && <Field label="Type"><select value={orderType} onChange={e => setOrder(e.target.value)}><option value="limit">Limit</option><option value="market">Market</option></select></Field>}
@@ -126,7 +127,8 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
     </div>
     <div className="stats"><Stat label="Raw edge">{pct(calc.raw)}</Stat><Stat label="Net edge">{pct(calc.net)}</Stat>
       <Stat label="Full Kelly">{pct(calc.fraction)}</Stat><Stat label="Taker fee / share">{price(calc.fee)}</Stat>
-      <Stat label="Capped stake">{usd(calc.stake)}</Stat></div>
+      {!edgeBlock && <Stat label="Capped stake">{usd(calc.stake)}</Stat>}</div>
+    {edgeBlock && <Msg>No suggestion · {edgeBlock}</Msg>}
     {trading && tooOldForLive && <Msg>Live requires an order book at most 15s old. Wait for a fresh quote.</Msg>}
     {trading && <button className="primary" disabled={!market?.accepting || !outcome || !q?.bids.length || !ask || !calc.eligible || !(calc.stake > 0) || state.killed || tooOldForLive || state.quoteBlocked}
       onClick={() => act('/trade', { desk, slug: market.slug, outcome, event,

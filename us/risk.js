@@ -4,10 +4,16 @@ export const settingsDefault = { bankroll: 1000, edge: 8, maxBet: 25, dailyLoss:
 
 export function sizedKelly({ settings, limits, bankroll = settings.bankroll, budget = Infinity, probability, price, rate }) {
   const calc = kelly({ bankroll, probability, price, rate, edge: settings.edge });
-  if (calc.stake == null) return calc;
+  if (!calc.eligible) return { ...calc, stake: null };
   const fractional = Math.floor(calc.stake * (settings.kellyFraction ?? .15) * 100 + 1e-9);
   const hard = Math.floor(Math.min(settings.bankroll, bankroll, settings.maxBet, limits?.available ?? 0, budget) * 100);
   return { ...calc, stake: Math.max(0, Math.min(fractional, hard)) / 100 };
+}
+
+export function kellyEdgeBlock(calc, threshold) {
+  if (calc.eligible || !Number.isFinite(calc.net) || !Number.isFinite(threshold)) return null;
+  const net = (100 * calc.net).toFixed(2), gate = threshold.toFixed(2);
+  return `net edge ${net} ${Number(net) < Number(gate) ? '<' : '≤'} ${gate}`;
 }
 
 export function checkRisk(trades, trade, settings) {
