@@ -13,7 +13,7 @@ import { buyOrderTerms, getFill, kellyEdgeBlock, researchStats, settingsDefault,
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
-import { terminalStatePoll } from './terminal-state.js';
+import { terminalInputGuard, terminalStatePoll } from './terminal-state.js';
 import { clip, columns, fitTerminalFrame, meter, orderReviewFrame, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
 import { assertBook, closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
@@ -159,6 +159,17 @@ test('terminal order review accepts an ellipsized question but not a clipped sid
   const confirmation = wrap('Market: ' + longQuestion, 29);
   assert.ok(confirmation.every(line => columns(line) <= 29));
   assert.equal(confirmation.join(''), 'Market: ' + longQuestion);
+});
+
+test('terminal order approval ignores paste and buffered keys', () => {
+  const input = terminalInputGuard(), yes = { name: 'y' };
+  assert.equal(input.orderAnswer(yes, 299), undefined);
+  assert.equal(input.isPaste({ name: 'paste-start' }), true);
+  assert.equal(input.orderAnswer(yes, 400), undefined);
+  assert.equal(input.orderAnswer({ name: 'paste-end' }, 500), undefined);
+  assert.equal(input.orderAnswer(yes, 600), true);
+  assert.equal(input.orderAnswer({ name: 'return' }, 600), false);
+  assert.equal(input.orderAnswer({ ...yes, ctrl: true }, 600), false);
 });
 
 test('terminal confirmation requires room for the full wrapped review and one-line prompt', () => {

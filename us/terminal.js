@@ -6,7 +6,7 @@ import { assets } from './markets.js';
 import { buyOrderTerms, getFill, kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
-import { terminalStatePoll } from './terminal-state.js';
+import { terminalInputGuard, terminalStatePoll } from './terminal-state.js';
 import { clean, clip, columns, fitTerminalFrame, meter, metric, orderReviewFrame, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
@@ -14,6 +14,7 @@ if (!input.isTTY || !output.isTTY) {
   console.error('Use npm run us in an interactive terminal, or npm run us:build && npm run us:web.');
   process.exit(1);
 }
+const keyboard = terminalInputGuard();
 const desk = await createUSDesk({ port: 0, dist: null });
 const server = desk.start();
 await once(server, 'listening');
@@ -306,15 +307,19 @@ async function confirmOrder(title, review, prompt) {
   const frame = orderReviewFrame(title, review, prompt, output.columns - 1, output.rows);
   if (!frame) throw resized;
   const accepted = await new Promise((resolve, reject) => {
+    const opened = performance.now();
     const onResize = () => {
       input.off('keypress', onKey);
       reject(resized);
     };
     const onKey = (_, key) => {
+      const answer = keyboard.orderAnswer(key, performance.now() - opened);
+      if (answer === undefined) return;
+      input.off('keypress', onKey);
       output.off('resize', onResize);
-      resolve(key?.name === 'y' && !key.ctrl && !key.meta);
+      resolve(answer);
     };
-    input.once('keypress', onKey);
+    input.on('keypress', onKey);
     output.once('resize', onResize);
     output.write('\x1b[H\x1b[2J' + frame.join('\r\n'));
   });
@@ -466,14 +471,14 @@ async function quit() {
   clearInterval(animation);
   stopStream();
   input.setRawMode(false);
-  output.write('\x1b[?25h\x1b[?1049l');
+  output.write('\x1b[?2004l\x1b[?25h\x1b[?1049l');
   try { await desk.shutdown(); } finally { input.pause(); server.close(); }
 }
 emitKeypressEvents(input);
 input.setRawMode(true);
-output.write('\x1b[?1049h\x1b[?25l');
+output.write('\x1b[?1049h\x1b[?2004h\x1b[?25l');
 input.on('keypress', (str, key) => {
-  if (stopping) return;
+  if (stopping || keyboard.isPaste(key)) return;
   if (key?.ctrl && key.name === 'c') { quit(); return; }
   if (editing) return;
   if (str === 'q') { quit(); return; }
