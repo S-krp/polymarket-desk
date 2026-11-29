@@ -1,0 +1,24 @@
+{
+  "name": "polymarket-desk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "vite build",
+    "start": "node --env-file-if-exists=.env terminal.js",
+    "web": "node --env-file-if-exists=.env server.js",
+    "test": "node --test",
+    "dev": "vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@polymarket/client": "0.20.1",
+    "express": "^5.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "viem": "^2.38.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0"
+  }
+}
