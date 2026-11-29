@@ -58,14 +58,15 @@ export async function createDesk({ dataDir = process.env.DATA_DIR ?? './data', r
   }
 
   async function openSession() {
-    if (session) return session;
     const local = await wallet.state();
     const key = local.address ? wallet.unlockedKey() : process.env.POLYMARKET_PRIVATE_KEY;
     if (!key) throw fail('Create or import and unlock a local wallet first.', 403);
     const { privateKeyToAccount } = await import('viem/accounts');
-    const address = local.address ?? process.env.POLYMARKET_WALLET_ADDRESS ?? privateKeyToAccount(key).address;
+    const signer = privateKeyToAccount(key).address.toLowerCase();
+    const address = (local.address ?? process.env.POLYMARKET_WALLET_ADDRESS ?? signer).toLowerCase();
+    if (session?.address === address && session.signer === signer) return session;
     const client = await liveClient(key, address, rpc);
-    session = { client, address: address.toLowerCase() };
+    session = { client, address, signer };
     return session;
   }
 
@@ -231,7 +232,12 @@ export async function createDesk({ dataDir = process.env.DATA_DIR ?? './data', r
     enabled = true;
     return { mode: mode() };
   }, body => { if (body.confirm === 'PAPER') disarmLive(); });
-  post('/wallet/create', async ({ password, imported }) => ({ address: await wallet.create(password, imported) }));
+  post('/wallet/create', async ({ password, imported }) => {
+    const address = await wallet.create(password, imported);
+    if (session) await stopLive();
+    session = undefined;
+    return { address };
+  });
   post('/wallet/unlock', async ({ password }) => ({ address: await wallet.unlock(password) }));
   post('/wallet/lock', async () => {
     await stopLive();

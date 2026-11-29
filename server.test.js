@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { createDesk } from './server.js';
 
 test('local API starts in paper and guards writes, live activation and mode races', async t => {
@@ -31,4 +32,50 @@ test('local API starts in paper and guards writes, live activation and mode race
   assert.ok(Date.parse(note.time));
   const notes = await (await fetch(origin + '/api/notes/test-market')).json();
   assert.deepEqual(notes, [note]);
+});
+
+test('creating a local wallet disarms the env signer and requires unlocking before switching signers', async t => {
+  const envKey = process.env.POLYMARKET_PRIVATE_KEY;
+  const envWallet = process.env.POLYMARKET_WALLET_ADDRESS;
+  t.after(() => {
+    if (envKey == null) delete process.env.POLYMARKET_PRIVATE_KEY;
+    else process.env.POLYMARKET_PRIVATE_KEY = envKey;
+    if (envWallet == null) delete process.env.POLYMARKET_WALLET_ADDRESS;
+    else process.env.POLYMARKET_WALLET_ADDRESS = envWallet;
+  });
+  const generated = generatePrivateKey();
+  process.env.POLYMARKET_PRIVATE_KEY = generated;
+  delete process.env.POLYMARKET_WALLET_ADDRESS;
+  const dir = await mkdtemp(join(tmpdir(), 'desk-test-'));
+  const server = (await createDesk({ dataDir: dir, port: 0 })).start({ quiet: true });
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const realFetch = globalThis.fetch;
+  const authenticated = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const uri = new URL(url.url ?? url);
+    if (uri.origin === origin) return realFetch(url, options);
+    if (uri.pathname === '/api/geoblock') return Response.json({ blocked: false });
+    assert.equal(uri.pathname, '/auth/api-key');
+    authenticated.push(new Headers(url.headers ?? options?.headers).get('POLY_ADDRESS')?.toLowerCase());
+    return Response.json({ apiKey: 'test', secret: 'c2VjcmV0', passphrase: 'test' });
+  });
+  const state = async () => (await fetch(origin + '/api/state')).json();
+  const { token } = await state();
+  const post = (path, body) => fetch(origin + '/api/' + path, {
+    method: 'POST', headers: { origin, 'x-desk-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const enable = () => post('mode', { confirm: 'ENABLE LIVE' });
+  const password = 'offline test password';
+  assert.equal((await enable()).status, 200);
+  const { address } = await (await post('wallet/create', { password })).json();
+  assert.equal((await state()).mode, 'paper');
+  assert.equal((await enable()).status, 403);
+  assert.equal((await post('wallet/unlock', { password })).status, 200);
+  assert.equal((await enable()).status, 200);
+  assert.deepEqual(authenticated, [privateKeyToAccount(generated).address.toLowerCase(), address.toLowerCase()]);
 });
