@@ -2,6 +2,7 @@ import { emitKeypressEvents } from 'node:readline';
 import { createDesk } from './server.js';
 import { assets, defaults, sizedKelly } from './desk.js';
 import { cash } from './terminal-format.js';
+import { createLiveStop } from './terminal-shutdown.js';
 
 const input = process.stdin;
 const output = process.stdout;
@@ -76,7 +77,9 @@ let state = { mode: 'paper', settings: defaults, wallet: {}, limits: {}, trades:
 let view = 'kelly', asset = 'BTC', event, slug, outcome, search = '', found, marketInfo, crypto, weather, events, notes, balances;
 let config = { probability: 65, limit: null, bankroll: null, side: 'Up', spend: 10 };
 let notice = 'Paper mode is active. Press ? for keyboard help.', prompt, busy = false, help = false, quit = false, secret;
-let stoppingLive = false;
+let exiting = false;
+const liveStop = createLiveStop(() => api('/mode', { confirm: 'PAPER' }));
+const stoppingMessage = 'Disabling live and canceling tracked open orders…';
 let liveKey, socket, wsOpen = false, wsData = {}, wsLast = 0, polling = false;
 
 async function api(path, payload) {
@@ -364,7 +367,7 @@ function render() {
       : view === 'wallet' ? walletPanels(w) : settingsPanels(w);
   const auto = state.automation ? ` · AUTO ${state.automation.desk.toUpperCase()}: ${state.automation.message}` : '';
   const status = state.pendingLive && state.mode === 'paper' ? '  ·  LIVE ORDERS NEED REVIEW' : '';
-  const footer = [styl(rule(w), 'line'), row((busy && !prompt ? 'Working… ' : '') + notice + auto + status, status ? 'orange' : 'amber'),
+  const footer = [styl(rule(w), 'line'), row((busy && !prompt ? 'Working… ' : '') + (liveStop.pending ? stoppingMessage : notice) + auto + status, status ? 'orange' : 'amber'),
     row(prompt ? promptDisplay(w) : keys[view], 'aqua'),
     row(prompt ? 'ENTER confirm  ·  ESC cancel' : '1–7 switch views  ·  l live/paper  ·  x stop auto  ·  ? help  ·  q quit', 'muted')];
   const fit = Math.max(0, h - header.length - footer.length);
@@ -587,29 +590,37 @@ function restore() {
 }
 
 async function exit() {
-  if (state.mode === 'live' && state.token) {
-    notice = 'Disabling live and canceling tracked open orders…';
+  if (exiting || quit) return;
+  exiting = true;
+  const stopping = liveStop.waitForExit(state.token && (state.mode === 'live' || state.pendingLive));
+  if (stopping) {
     render();
     try {
-      const result = await api('/mode', { confirm: 'PAPER' });
+      const result = await stopping;
       restore();
       if (result.pendingLive) console.error('Live orders need reconciliation. Check your Polymarket account.');
-    } catch { restore(); console.error('Could not confirm live shutdown. Check your Polymarket account now.'); }
+    } catch {
+      exiting = false;
+      notice = 'Quit canceled: could not confirm live shutdown. Check your Polymarket account.';
+      render();
+      return;
+    }
   } else restore();
   server.close();
   process.exit(0);
 }
 
 async function stopLive() {
-  if (stoppingLive) return;
-  stoppingLive = true;
+  if (liveStop.pending) return;
   if (prompt) onPrompt(null, { name: 'escape' });
+  const stopping = liveStop.request();
+  render();
   try {
-    const result = await api('/mode', { confirm: 'PAPER' });
+    const result = await stopping;
     state = { ...state, mode: result.mode, pendingLive: result.pendingLive, automation: null };
     notice = 'Live stopped. Check the ledger for any unresolved orders.';
   } catch (error) { notice = error.message; }
-  finally { stoppingLive = false; poll(); render(); }
+  finally { poll(); render(); }
 }
 
 output.write('\x1b[?1049h\x1b[?25l\x1b[2J');
@@ -617,21 +628,22 @@ emitKeypressEvents(input);
 input.setRawMode(true);
 input.resume();
 input.on('keypress', (ch, key = {}) => {
-  if (quit) return;
+  if (quit || exiting) return;
   if (state.token && ((ch === 'l' && !prompt && state.mode === 'live') || (key.ctrl && key.name === 'l'))) {
     stopLive();
     return;
   }
   if (key.ctrl && key.name === 'c') {
     if (prompt) onPrompt(ch, { name: 'escape' });
-    else if (!busy) { busy = true; exit(); }
+    else if (!busy || liveStop.pending) exit();
     return;
   }
   if (prompt) { onPrompt(ch, key); return; }
+  if (ch === 'q' && liveStop.pending) { exit(); return; }
   if (busy) return;
   if (key.name === 'escape') { secret = undefined; help = false; render(); return; }
   if (ch === '?') { help = !help; render(); return; }
-  if (ch === 'q') { busy = true; exit(); return; }
+  if (ch === 'q') { exit(); return; }
   if (/^[1-7]$/.test(ch ?? '')) { go(tabs[+ch - 1]); render(); return; }
   if (!state.token || help) return;
   busy = true;
