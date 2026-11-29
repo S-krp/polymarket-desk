@@ -6,6 +6,7 @@ import { assets } from './markets.js';
 import { sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookPollMs, feedMessage } from './feed.js';
+import { terminalStatePoll } from './terminal-state.js';
 import { clean, clip, columns, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
@@ -35,6 +36,7 @@ async function api(path, body) {
   if (!response.ok) throw Object.assign(new Error(row.error ?? 'The request was rejected.'), { retryAt: row.retryAt });
   return row;
 }
+const refreshState = terminalStatePoll(() => api('/state'), current => { state = current; }, error => { notice = error.message; });
 function stopStream() {
   stream?.abort();
   stream = null;
@@ -82,11 +84,14 @@ function focus() {
   return { m, outcome, book: fresh(ws) ? ws : fresh(snapshot) ? snapshot : null, snapshot, issue };
 }
 async function poll() {
+  if (stopping) return;
+  await refreshState();
+  if (!state || stopping) return;
+  render();
   if (polling || stopping || (pollIssue?.retryAt ?? 0) > Date.now()) return;
   polling = true;
   const before = tab;
   try {
-    state = await api('/state');
     if (tab <= 1) {
       markets ??= await api('/markets?q=' + encodeURIComponent(query));
       selected ??= (markets.find(m => m.accepting) ?? markets[0])?.slug;
@@ -345,10 +350,16 @@ async function command(key) {
         maxSeconds: Number(await ask(rl, 'Max seconds left', '120')) });
     } else if (key === 'l') {
       const confirm = state.mode === 'live' ? 'PAPER' : 'ENABLE LIVE';
-      if (await ask(rl, 'Type ' + confirm) === confirm) await api('/mode', { confirm });
+      if (await ask(rl, 'Type ' + confirm) === confirm) {
+        await api('/mode', { confirm });
+        await refreshState();
+      }
     } else if (key === 'x') {
       const confirm = state.killed ? 'RESET CIRCUIT' : 'KILL';
-      if (await ask(rl, 'Type ' + confirm) === confirm) await api('/kill', { confirm });
+      if (await ask(rl, 'Type ' + confirm) === confirm) {
+        await api('/kill', { confirm });
+        await refreshState();
+      }
     } else if (key === 'c' || key === 'd') {
       const row = await pick(rl, state.trades.filter(t => key === 'd' ? t.status === 'open'
         : t.status === 'filled' && !t.exit && t.mode === state.mode), t => t.mode + ' · ' + t.side + ' · ' + t.question);
@@ -363,6 +374,7 @@ async function command(key) {
     rl.close();
     if (!stopping) {
       input.setRawMode(true);
+      input.resume();
       output.write('\x1b[?25l');
       editing = false;
       render();

@@ -12,6 +12,7 @@ import { getFill, researchStats, settingsDefault, sizedKelly } from './risk.js';
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
+import { terminalStatePoll } from './terminal-state.js';
 import { columns, meter, paint, panel, priceTick, trace } from './terminal-view.js';
 import { closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
@@ -121,6 +122,17 @@ test('terminal panels fit narrow columns and ticks flash only on price changes f
   assert.equal(priceTick(start, .7, 'up', 200), start);
   assert.deepEqual(priceTick(start, .6, 'up', 500), { key: 'up', price: .6, change: -1, until: 1900 });
   assert.equal(priceTick(start, .4, 'down', 500).change, undefined);
+});
+
+test('a delayed terminal state read cannot overwrite a newer post-command state', async () => {
+  let current, resolveOld;
+  const reads = [new Promise(resolve => { resolveOld = resolve; }), Promise.resolve({ mode: 'paper', killed: true })];
+  const refresh = terminalStatePoll(() => reads.shift(), value => { current = value; }, assert.fail);
+  const old = refresh();
+  await refresh();
+  resolveOld({ mode: 'live', killed: false });
+  await old;
+  assert.deepEqual(current, { mode: 'paper', killed: true });
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {
