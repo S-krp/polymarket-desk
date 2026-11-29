@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { assets, checkRisk, fail, feePerShare, getFill, isPending, kelly, number, risk, windowStart, winner } from './desk.js';
+import { assets, checkRisk, fail, feePerShare, getFill, isPending, number, risk, sizedKelly, windowStart, winner } from './desk.js';
 import { assertRegion } from './live.js';
 import { book, bySlug } from './markets.js';
 import { weatherDesk } from './weather.js';
@@ -27,21 +27,24 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
     if (!selected) throw fail('The selected outcome is not a verified forecast bucket.');
     probability = selected.probability;
   }
-  const calc = kelly({ bankroll: state.settings.bankroll, probability, price: limit, rate: m.rate, edge: state.settings.edge });
-  if (!calc.eligible) throw fail('The fee-adjusted edge must strictly exceed your threshold.');
-  const requested = input.budget == null ? Infinity : number(input.budget, 'Maximum spend', 0.01, 1000000);
   const limits = risk(state.trades, mode, state.settings);
-  const budget = Math.min(requested, calc.stake, state.settings.maxBet, limits.available);
-  const shares = Math.floor((budget / calc.cost) * 100) / 100;
+  const budget = input.budget == null ? undefined : number(input.budget, 'Maximum spend', 0.01, 1000000);
+  const calc = sizedKelly({ settings: state.settings, limits, budget, probability, price: limit, rate: m.rate });
+  if (!calc.eligible) throw fail('The fee-adjusted edge must strictly exceed your threshold.');
+  const maxCost = shares => shares * limit + Math.ceil(shares * calc.fee * 1e5) / 1e5;
+  let hundredths = Math.floor((calc.stake / calc.cost) * 100);
+  while (maxCost(hundredths / 100) > calc.stake) hundredths--;
+  const shares = hundredths / 100;
   if (shares < Math.max(b.min, .01)) throw fail(limits.halted ? 'Daily loss limit reached. Trading halted.' : `The permitted stake is below the market minimum of ${b.min} shares.`, 409);
   const trade = { id: randomUUID(), desk, mode, slug, question: m.question, outcome: outcome.id, side: outcome.name, created: Date.now(),
-    end: m.end, rate: m.rate, limit, probability, shares, cost: shares * calc.cost, status: mode === 'paper' ? 'open' : 'submitting', automated: !!input.automated };
+    end: m.end, rate: m.rate, limit, probability, shares, cost: maxCost(shares), status: mode === 'paper' ? 'open' : 'submitting', automated: !!input.automated };
   checkRisk(state.trades, trade, state.settings);
   const fill = getFill(b.asks, shares, limit, m.rate);
   if (desk !== 'kelly' && !fill) throw fail('Not enough displayed liquidity at the quoted price. Try a smaller bet.');
   if (!armed()) throw fail('Execution was disarmed before the order was sent.', 409);
   if (mode === 'paper') {
     if (fill) {
+      if (fill.cost > calc.stake) throw fail('The fee-rounded fill exceeds the permitted stake. Try a smaller bet.');
       checkRisk(state.trades, { ...trade, cost: fill.cost }, state.settings);
       Object.assign(trade, fill, { status: 'filled' });
     }
@@ -114,7 +117,7 @@ export async function refreshTrade(trade, service) {
     if (!market.accepting) return;
     const { asks } = await book(trade.outcome, 2000);
     const fill = getFill(asks, trade.shares, trade.limit, trade.rate);
-    if (fill && fill.cost <= trade.cost + 1e-8) Object.assign(trade, fill, { status: 'filled' });
+    if (fill && fill.cost <= trade.cost) Object.assign(trade, fill, { status: 'filled' });
   }
   const result = winner(market);
   if (result && trade.status === 'filled') {

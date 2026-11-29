@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from 'node:readline';
 import { createDesk } from './server.js';
-import { assets, defaults, kelly } from './desk.js';
+import { assets, defaults, sizedKelly } from './desk.js';
 
 const input = process.stdin;
 const output = process.stdout;
@@ -171,23 +171,23 @@ function look() {
     const index = m?.outcomes.findIndex(o => o.name === config.side) ?? -1;
     const o = index >= 0 ? m.outcomes[index] : null;
     const price = (o && wsData[o.id] ? wsData[o.id].ask : crypto?.books[index]?.asks[0]?.price);
-    return { m, o, price, calc: calc(m?.rate, price) };
+    return { m, o, price, calc: calc(m?.rate, price, undefined, config.spend) };
   }
   const m = marketInfo?.market, o = m?.outcomes.find(x => x.id === marketInfo?.selected);
   const q = o && wsData[o.id];
   const price = (view === 'kelly' ? config.limit : null) ?? ((q ? q.ask : marketInfo?.book?.asks[0]?.price) ?? o?.price);
-  return { m, o, price, calc: calc(m?.rate, price, view === 'kelly' ? config.bankroll : null) };
+  return { m, o, price, calc: calc(m?.rate, price, view === 'kelly' ? config.bankroll ?? undefined : undefined) };
 }
 
-function calc(rate, price, bankroll) {
-  return price > 0 && price < 1 ? kelly({ bankroll: bankroll ?? state.settings.bankroll,
-    probability: config.probability / 100, price, rate, edge: state.settings.edge }) : {};
+function calc(rate, price, bankroll, budget) {
+  return price > 0 && price < 1 ? sizedKelly({ settings: state.settings, limits: state.limits, bankroll, budget,
+    probability: config.probability / 100, price, rate }) : {};
 }
 
 function sizingRows(c, price) {
   return [metric('Probability', p(config.probability / 100), 'aqua') + '    ' + metric('Price', cents(price), 'aqua'),
     metric('Raw edge ', pp(c.raw), 'ink') + '    ' + metric('Net edge', pp(c.net), c.eligible ? 'mint' : 'orange'),
-    metric('Kelly    ', p(c.fraction)) + '    ' + metric('Stake   ', cash(c.stake)),
+    metric('Kelly    ', p(c.fraction)) + '    ' + metric('Capped stake', cash(c.stake)),
     metric('Fee/share', cash(c.fee, 5), 'muted') + '    ' + metric('Edge floor', state.settings.edge + 'pp', 'muted'),
     styl(c.eligible ? '◆ Clears the fee-adjusted edge threshold' : '◇ No order suggested', c.eligible ? 'mint' : 'orange')];
 }
@@ -258,8 +258,8 @@ function cryptoPanels(w) {
 
 const weatherCalc = b => {
   const q = wsData[b.outcome] ?? b;
-  return { ...b, ...q, calc: q.ask > 0 ? kelly({ bankroll: state.settings.bankroll, probability: b.probability, price: q.ask,
-    rate: b.market.rate, edge: state.settings.edge }) : {} };
+  return { ...b, ...q, calc: q.ask > 0 ? sizedKelly({ settings: state.settings, limits: state.limits,
+    probability: b.probability, price: q.ask, rate: b.market.rate }) : {} };
 };
 
 function weatherPanels(w) {
@@ -277,7 +277,7 @@ function weatherPanels(w) {
       styl('GFS ensemble frequencies are not calibrated; settlement uses station observations.', 'muted'),
     ], w), '',
     ...box('FORECAST vs. YES ORDER BOOK', humanRows([
-      ['#', 'BUCKET', 'MODEL', 'BID', 'ASK', 'NET EDGE', 'KELLY'],
+      ['#', 'BUCKET', 'MODEL', 'BID', 'ASK', 'NET EDGE', 'CAPPED STAKE'],
       ...rows.map((b, i) => [i + 1, b.market.bucket, p(b.probability), cents(b.bid), cents(b.ask),
         [pp(b.calc.net), b.calc.eligible ? 'mint' : 'muted'], cash(b.calc.stake)]),
     ], widths), w),
@@ -456,7 +456,7 @@ async function marketAction(ch) {
   }
   if (view === 'kelly' && ['p', 'a'].includes(ch)) {
     const { m, o, price, calc: c } = look();
-    if (!m?.accepting || !o || !c.eligible) throw new Error('No eligible limit order for this market and price.');
+    if (!m?.accepting || !o || !c.eligible || !c.stake) throw new Error('No eligible limit order at this price and risk budget.');
     const order = { desk: 'kelly', slug: m.slug, outcome: o.id, probability: config.probability / 100,
       limit: price, budget: c.stake };
     return execute(ch, order, 'Kelly ' + safe(o.name) + ' at ' + cents(price));
@@ -491,7 +491,7 @@ async function cryptoAction(ch) {
   }
   if (['p', 'a'].includes(ch)) {
     const { m, o, calc: c } = look();
-    if (ch === 'p' && (!m?.accepting || !o || !c.eligible)) throw new Error('No eligible live-priced ticket in this window.');
+    if (ch === 'p' && (!m?.accepting || !o || !c.eligible || !c.stake)) throw new Error('No eligible ticket at this price and risk budget.');
     return execute(ch, { desk: 'crypto', slug: m?.slug, outcome: o?.id, asset, side: config.side,
       probability: config.probability / 100, budget: config.spend }, asset + ' ' + config.side + ' window order');
   }
@@ -507,7 +507,7 @@ async function weatherAction(ch) {
   }
   if (ch === 'a' && event) return execute(ch, { desk: 'weather', event, probability: 0 }, 'weather best-bucket rule');
   if (ch === 'p') {
-    const b = await choose('Select eligible bucket', options((weather?.buckets ?? []).map(weatherCalc).filter(b => b.market.accepting && b.calc.eligible),
+    const b = await choose('Select eligible bucket', options((weather?.buckets ?? []).map(weatherCalc).filter(b => b.market.accepting && b.calc.eligible && b.calc.stake),
       b => b.market.bucket + ' · edge ' + pp(b.calc.net) + ' · ask ' + cents(b.ask)));
     return execute(ch, { desk: 'weather', event, slug: b.market.slug, outcome: b.outcome, probability: b.probability }, safe(b.market.bucket));
   }

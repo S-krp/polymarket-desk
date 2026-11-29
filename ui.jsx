@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { assets, defaults, kelly } from './desk.js';
+import { assets, defaults, sizedKelly } from './desk.js';
 import './ui.css';
 
 const dollar = (n, digits = 2) => n == null ? '—' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: digits, minimumFractionDigits: digits }).format(n);
@@ -130,7 +130,7 @@ function MarketPicker({ selected, pick }) {
 function SizeMetrics({ calc, edge, settings }) {
   return <><div className="metrics four">
     <Metric name="Raw edge" value={points(calc.raw)}/><Metric name="After taker fee" value={points(calc.net)} tone={calc.eligible ? 'mint' : ''}/>
-    <Metric name="Kelly fraction" value={prob(calc.fraction)}/><Metric name="Full Kelly stake" value={dollar(calc.stake)} tone="mint"/>
+    <Metric name="Kelly fraction" value={prob(calc.fraction)}/><Metric name="Capped stake" value={dollar(calc.stake)} tone="mint"/>
   </div><div className="callout"><strong>{calc.eligible ? 'Edge clears the threshold' : 'No order suggested'}</strong>
     <span>Requires more than {edge} pp after fees. Fee per share: {dollar(calc.fee, 4)} · per-bet cap: {dollar(settings.maxBet)}.</span>
   </div></>;
@@ -168,9 +168,9 @@ function MarketDesk({ research, state, act }) {
   const price = research || limit === '' ? marketPrice : +limit / 100;
   const bankroll = bank === '' || research ? settings.bankroll : +bank;
   const ready = price > 0 && price < 1 && estimate !== '' && +estimate >= 0 && +estimate <= 100 && bankroll > 0;
-  const calc = ready ? kelly({ bankroll, probability: +estimate / 100, price, rate: m?.rate, edge: settings.edge }) : {};
+  const calc = ready ? sizedKelly({ settings, limits, bankroll, probability: +estimate / 100, price, rate: m?.rate }) : {};
   const order = { desk: 'kelly', slug, outcome: active?.id, probability: +estimate / 100, limit: price,
-    budget: calc.stake > 0 ? Math.max(.01, calc.stake) : undefined };
+    budget: calc.stake };
   function pick(next) { setSelected(next); setOutcome(''); setLimit(''); setNote(''); }
   return <div className="columns"><div className="stack">
     <MarketPicker selected={selected} pick={pick}/>
@@ -185,9 +185,9 @@ function MarketDesk({ research, state, act }) {
         <div className="form-metric"><small>TAKER FEE RATE</small><strong>{prob(m?.rate)}</strong></div></div>}
       <SizeMetrics calc={calc} edge={settings.edge} settings={settings}/>
       {!research && <div className="actions">
-        <button className="primary" disabled={!calc.eligible || !m?.accepting || limits?.halted} onClick={() => act('/trade', order, 'Limit order added.', mode === 'live' ? 'Send this real limit order?' : null)}>
+        <button className="primary" disabled={!calc.eligible || !calc.stake || !m?.accepting || limits?.halted} onClick={() => act('/trade', order, 'Limit order added.', mode === 'live' ? 'Send this real limit order?' : null)}>
           Place {mode} limit order</button>
-        <button disabled={!calc.eligible || !m?.accepting || limits?.halted} onClick={() => act('/automation', { ...order, confirm: 'ARM ' + mode.toUpperCase() }, 'Kelly automation armed.', 'Arm one Kelly order for this market when it passes the risk checks?')}>Arm auto order</button>
+        <button disabled={!calc.eligible || !calc.stake || !m?.accepting || limits?.halted} onClick={() => act('/automation', { ...order, confirm: 'ARM ' + mode.toUpperCase() }, 'Kelly automation armed.', 'Arm one Kelly order for this market when it passes the risk checks?')}>Arm auto order</button>
       </div>}
       {research && m?.description && <details><summary>Read market resolution rules</summary><p>{m.description}</p></details>}
     </Panel>
@@ -242,8 +242,9 @@ function CryptoDesk({ state, act }) {
   const index = m?.outcomes.findIndex(o => o.name === side);
   const outcome = index >= 0 ? m.outcomes[index] : null;
   const ask = outcome ? top(outcome, index).ask : null;
-  const valid = estimate !== '' && +estimate >= 0 && +estimate <= 100 && +spend > 0;
-  const calc = ask && valid ? kelly({ bankroll: state.settings.bankroll, probability: +estimate / 100, price: ask, rate: m.rate, edge: state.settings.edge }) : {};
+  const valid = estimate !== '' && +estimate >= 0 && +estimate <= 100 && +spend >= .01;
+  const calc = ask && valid ? sizedKelly({ settings: state.settings, limits: state.limits, budget: +spend,
+    probability: +estimate / 100, price: ask, rate: m.rate }) : {};
   const order = { desk: 'crypto', slug: m?.slug, outcome: outcome?.id, asset, side, probability: +estimate / 100, budget: +spend };
   const resolved = data?.tape.filter(t => t.result) ?? [];
   const base = resolved.length ? resolved.filter(t => t.result === 'Up').length / resolved.length : null;
@@ -262,7 +263,7 @@ function CryptoDesk({ state, act }) {
           <NumberField name="Your probability (%)" value={estimate} update={setEstimate} min={0} max={100}/>
           <NumberField name="Max spend ($)" value={spend} update={setSpend} min={0.01} max={state.settings.maxBet}/></div>
         <SizeMetrics calc={calc} edge={state.settings.edge} settings={state.settings}/>
-        <div className="actions"><button className="primary" disabled={!calc.eligible || !m?.accepting || !seconds || state.limits?.halted}
+        <div className="actions"><button className="primary" disabled={!calc.eligible || !calc.stake || !m?.accepting || !seconds || state.limits?.halted}
           onClick={() => act('/trade', order, 'Trade recorded.', state.mode === 'live' ? 'Send a real fill-or-kill buy at the current best ask?' : null)}>Place {state.mode} trade</button>
           <button disabled={!valid || state.limits?.halted} onClick={() => act('/automation', { ...order, confirm: 'ARM ' + state.mode.toUpperCase() },
             'Crypto automation armed.', 'Use this same outcome and your probability in each new 5-minute window when it clears the risk and edge checks?')}>Arm window rule</button></div>
@@ -291,14 +292,14 @@ function WeatherDesk({ state, act }) {
     {data && <div className="metrics three"><Metric name="Resolution station" value={data.station}/><Metric name="Target local day" value={data.date}/>
       <Metric name="Forecast members" value={data.members} tone="mint" note="GFS ensemble · hourly maxima"/></div>}
   </Panel><Panel title="Forecast vs. market" tag={live.open ? '● WS CONNECTED' : 'CLOB SNAPSHOT'}>
-    {data ? <><div className="table-scroll"><table><thead><tr><th>Bucket</th><th>Model P(Yes)</th><th>Bid / Ask</th><th>Net edge</th><th>Kelly stake</th><th>Order</th></tr></thead>
+    {data ? <><div className="table-scroll"><table><thead><tr><th>Bucket</th><th>Model P(Yes)</th><th>Bid / Ask</th><th>Net edge</th><th>Capped stake</th><th>Order</th></tr></thead>
       <tbody>{data.buckets.map(b => {
         const q = live.values[b.outcome];
         const ask = q ? q.ask : b.ask;
-        const calc = ask ? kelly({ bankroll: state.settings.bankroll, probability: b.probability, price: ask, rate: b.market.rate, edge: state.settings.edge }) : {};
+        const calc = ask ? sizedKelly({ settings: state.settings, limits: state.limits, probability: b.probability, price: ask, rate: b.market.rate }) : {};
         return <tr key={b.market.slug}><td>{b.market.bucket}</td><td>{prob(b.probability)}</td><td>{quote(q ? q.bid : b.bid)} / {quote(ask)}</td>
           <td className={calc.eligible ? 'mint' : ''}>{points(calc.net)}</td><td>{dollar(calc.stake)}</td>
-          <td><button disabled={!calc.eligible || !b.market.accepting || state.limits?.halted}
+          <td><button disabled={!calc.eligible || !calc.stake || !b.market.accepting || state.limits?.halted}
             onClick={() => act('/trade', { desk: 'weather', event, slug: b.market.slug, outcome: b.outcome, probability: b.probability },
               'Weather trade recorded.', state.mode === 'live' ? 'Buy this weather bucket with real pUSD if it still clears the edge and risk gates?' : null)}>Buy {state.mode}</button></td></tr>;
       })}</tbody></table></div>

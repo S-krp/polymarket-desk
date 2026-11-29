@@ -26,7 +26,8 @@ export async function liveClient(key, wallet, rpc) {
       });
       return client.placeMarketOrder({
         assetId: trade.outcome, side: OrderSide.BUY, orderType: OrderType.FOK, maxPrice: trade.limit,
-        amount: (Math.floor(trade.shares * trade.limit * 100) / 100).toFixed(2), maxSpend: trade.cost.toFixed(6),
+        amount: (Math.floor(trade.shares * trade.limit * 100) / 100).toFixed(2),
+        maxSpend: (Math.floor(trade.cost * 1e6) / 1e6).toFixed(6),
       });
     },
     fetchOrder: orderId => client.fetchOrder({ orderId }),

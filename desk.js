@@ -26,6 +26,14 @@ export function kelly({ bankroll, probability, price, rate, edge }) {
     stake: fraction == null ? null : fraction * bankroll, eligible: net != null && net - edge / 100 > 1e-10 };
 }
 
+export function sizedKelly({ settings, limits, bankroll = settings.bankroll, budget = Infinity, probability, price, rate }) {
+  const calc = kelly({ bankroll, probability, price, rate, edge: settings.edge });
+  if (calc.stake == null) return calc;
+  const capped = Math.max(0, Math.min(calc.stake, bankroll, settings.bankroll, settings.maxBet, limits?.available ?? 0, budget));
+  const cents = Math.round(capped * 100);
+  return { ...calc, stake: (cents / 100 > capped ? cents - 1 : cents) / 100 };
+}
+
 export function feeRate(market) {
   const rate = market.feeSchedule?.rate;
   if (market.feesEnabled === false) return 0;
@@ -64,8 +72,8 @@ export function checkRisk(trades, trade, settings, now) {
     throw fail('Only one Kelly limit order can be outstanding.', 409);
   }
   if (limits.halted) throw fail('Daily loss limit reached. Trading is halted until the next UTC day.', 409);
-  if (trade.cost > settings.maxBet + 1e-8) throw fail('This order exceeds the per-bet limit.');
-  if (trade.cost > limits.available + 1e-8) throw fail('This order exceeds remaining bankroll or daily risk budget.', 409);
+  if (trade.cost > settings.maxBet) throw fail('This order exceeds the per-bet limit.');
+  if (trade.cost > Math.min(settings.bankroll, limits.available)) throw fail('This order exceeds bankroll or remaining daily risk budget.', 409);
 }
 
 export function getFill(asks, shares, limit, rate) {

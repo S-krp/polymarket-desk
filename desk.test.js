@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkRisk, feePerShare, feeRate, getFill, kelly, risk, windowStart, winner } from './desk.js';
+import { checkRisk, feePerShare, feeRate, getFill, kelly, risk, sizedKelly, windowStart, winner } from './desk.js';
 import { bucket, modelMaxima } from './weather.js';
 import { market } from './markets.js';
 import { submitTrade } from './trading.js';
@@ -30,6 +30,19 @@ test('threshold is strict and fees, not just the raw edge, matter', () => {
   assert.equal(feeRate({ feesEnabled: true, feeSchedule: { rate: .01, exponent: 1, takerOnly: true } }), .01);
 });
 
+test('display sizing caps full Kelly at ticket spend, per-bet limit, risk room and bankroll', () => {
+  const input = { settings: { bankroll: 1000, maxBet: 25, edge: 8 }, limits: { available: 75 },
+    price: .3, probability: .9, rate: .05 };
+  assert.ok(kelly({ ...input, ...input.settings }).stake > 800);
+  assert.equal(sizedKelly({ ...input, budget: 10 }).stake, 10);
+  assert.equal(sizedKelly(input).stake, 25);
+  assert.equal(sizedKelly({ ...input, limits: { available: 7.567 } }).stake, 7.56);
+  assert.equal(sizedKelly({ ...input, limits: { available: 0 } }).stake, 0);
+  assert.equal(sizedKelly({ ...input, limits: undefined }).stake, 0);
+  assert.equal(sizedKelly({ ...input, bankroll: 10000, settings: { ...input.settings, bankroll: 15 } }).stake, 15);
+  assert.equal(sizedKelly({ ...input, rate: null }).stake, null);
+});
+
 test('paper fills require executable depth and apply fees at each level', () => {
   const asks = [{ price: .4, size: 5 }, { price: .41, size: 5 }];
   assert.equal(getFill(asks, 8, .4, .01), null);
@@ -49,6 +62,8 @@ test('ledger caps cost, all open exposure, and gross daily losses across desks',
   assert.throws(() => checkRisk([], { ...next, cost: 20.01 }, settings, now), /per-bet/);
   assert.throws(() => checkRisk(rows, next, settings, now), /daily risk/);
   assert.doesNotThrow(() => checkRisk(rows, { ...next, cost: 10 }, settings, now));
+  assert.throws(() => checkRisk([{ mode: 'paper', status: 'settled', pnl: 5, settledAt: now }],
+    { ...next, cost: 2 }, { ...settings, bankroll: 1 }, now), /bankroll/);
   rows.push({ mode: 'paper', status: 'settled', pnl: -16, settledAt: now });
   assert.throws(() => checkRisk(rows, { ...next, desk: 'weather' }, settings, now), /halted/);
   assert.equal(risk(rows, 'paper', settings, now + 86400000).available, 19);
@@ -79,6 +94,34 @@ test('the kill switch prevents submission during a live exchange preflight', asy
     mode: 'live', armed: () => armed }), /disarmed/);
   assert.equal(submit.mock.callCount(), 0);
   assert.equal(state.trades[0].status, 'canceled');
+});
+
+test('paper and automated live sizing cap fee-inclusive order costs on the server', async t => {
+  const slug = `btc-updown-5m-${windowStart()}`;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.includes('/markets/slug/')) return Response.json({ slug, active: true, closed: false, acceptingOrders: true,
+      endDate: new Date(Date.now() + 3600000).toISOString(), clobTokenIds: '["123","456"]',
+      outcomes: '["Up","Down"]', outcomePrices: '["0.3","0.7"]', feesEnabled: true,
+      feeSchedule: { exponent: 1, takerOnly: true, rate: .05 } });
+    if (url.includes('/book?')) return Response.json({ min_order_size: '5', tick_size: '0.01', asks: [{ price: '0.3', size: '100' }] });
+    if (url.includes('/api/geoblock')) return Response.json({ blocked: false });
+    throw new Error('Unexpected public request');
+  });
+  const submit = t.mock.fn(async () => ({ ok: true, orderId: 'test-order' }));
+  const state = { settings: { bankroll: 1000, maxBet: 10, dailyLoss: 75, edge: 8 }, trades: [] };
+  const order = { state, save: async () => {}, armed: () => true, walletAddress: 'test-wallet',
+    service: { openOrders: async () => [], submit },
+    input: { desk: 'crypto', slug, outcome: '123', probability: .9, budget: 900 } };
+  const paper = await submitTrade({ ...order, mode: 'paper' });
+  assert.equal(paper.status, 'filled');
+  assert.ok(paper.fees > 0 && paper.cost > 9.99 && paper.cost <= 10);
+  state.trades.push({ mode: 'paper', desk: 'crypto', status: 'settled', pnl: 0, settledAt: Date.now() },
+    { mode: 'live', status: 'settled', pnl: -68, settledAt: Date.now() });
+  await submitTrade({ ...order, mode: 'live', input: { ...order.input, automated: true } });
+  assert.equal(submit.mock.callCount(), 1);
+  const [live] = submit.mock.calls[0].arguments;
+  assert.equal(live.automated, true);
+  assert.ok(live.cost > 6.99 && live.cost <= 7);
 });
 
 test('five-minute windows and oracle settlement never infer a winner from a near-one quote', () => {
