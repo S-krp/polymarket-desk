@@ -172,6 +172,11 @@ test('paper market fills walk the low ask first, obey limits, and book sell-side
   assert.equal(estimate.limit, trade.limit);
   assert.equal(estimate.shares, trade.shares);
   assert.ok(estimate.fee >= trade.fees && estimate.cost >= trade.cost);
+  const preview = getFill(estimate.asks, estimate.shares, estimate.limit, .0695);
+  assert.deepEqual(preview, { fillPrice: trade.fillPrice, subtotal: trade.subtotal, fees: trade.fees, cost: trade.cost });
+  assert.notEqual(preview.fillPrice, estimate.limit);
+  assert.notEqual(preview.fees, estimate.fee);
+  assert.notEqual(preview.cost, estimate.cost);
   assert.ok(Math.abs(trade.fillPrice - (2 * .33 + 8 * .36) / 10) < 1e-10);
   assert.ok(Math.abs(trade.fees - .0695 * (2 * .33 * .67 + 8 * .36 * .64)) < 1e-10);
   await closeTrade({ trade, trades: ledger.trades, save, armed, venue });

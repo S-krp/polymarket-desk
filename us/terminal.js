@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import { once } from 'node:events';
 import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
-import { buyOrderTerms, kellyEdgeBlock, sizedKelly } from './risk.js';
+import { buyOrderTerms, getFill, kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
@@ -361,10 +361,15 @@ async function command(key) {
         settings: state.settings, limits: state.limits, probability, price, rate: m.rate, budget: calc.stake,
       }) });
       if (!(terms.shares >= Math.max(book.min, .01))) throw new Error('The ticket cannot cover the market minimum.');
+      const fill = getFill(terms.asks, terms.shares, terms.limit, m.rate);
+      if (orderType === 'market' && !fill) throw new Error('Not enough liquidity for a full fill at the checked prices.');
       const review = [`Market: ${clean(m.question)}`, `Side: ${clean(outcome.name)}`,
-        `${orderType === 'limit' ? 'Limit price' : 'Market price estimate'}: ${quote(terms.limit)}`,
-        `Estimated contracts: ${terms.shares}`, `Estimated stake (incl. fee): ${cash(terms.cost, 8)}`,
-        `Estimated taker fee: ${cash(terms.fee, 8)}`, `Spend cap: ${cash(calc.stake)}`,
+        `${orderType === 'limit' ? 'Limit price' : 'Market price cap (estimate)'}: ${quote(terms.limit)}`,
+        ...(fill ? [`Estimated contracts: ${terms.shares}`, `Estimated average fill price (VWAP): ${quote(fill.fillPrice)}`,
+          `Estimated taker fee: ${cash(fill.fees, 8)}`, `Estimated total stake (incl. fee): ${cash(fill.cost, 8)}`]
+          : [`Order contracts: ${terms.shares}`, 'No full-fill estimate at this limit; the order may rest.',
+            `Maximum reserved stake (incl. fee): ${cash(terms.cost, 8)}`]),
+        `Spend cap: ${cash(calc.stake)}`,
         'The desk rechecks a fresh book before sending. Estimates can change.'];
       output.write(review.flatMap(line => wrap(line, Math.max(2, (output.columns || 108) - 1))).join('\n') + '\n\n');
       const confirm = expectedMode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
