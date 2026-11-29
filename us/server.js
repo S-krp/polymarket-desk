@@ -1,4 +1,5 @@
 import express from 'express';
+import { bookPollMs } from './feed.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -166,9 +167,10 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
     authenticatedFeed: !!(keyId && secretKey), equity: equityCurve(state.trades, state.settings.bankroll) }));
   get('/markets', req => venue.search(req.query.q));
   get('/market/:slug', req => venue.detail(req.params.slug, req.query.outcome));
-  get('/marks', async () => {
-    const rows = state.trades.filter(t => t.status === 'filled');
-    const books = new Map([...new Set(rows.map(t => t.outcome))].map(id => [id, venue.book(id, 2000).catch(() => null)]));
+  get('/marks', async req => {
+    const ids = new Set(typeof req.query.ids === 'string' ? req.query.ids.split(',').slice(0, 15) : []);
+    const rows = state.trades.filter(t => ids.has(t.id) && t.status === 'filled');
+    const books = new Map([...new Set(rows.map(t => t.outcome))].map(id => [id, venue.book(id, bookPollMs).catch(() => null)]));
     return Object.fromEntries(await Promise.all(rows.map(async row => {
       const b = await books.get(row.outcome);
       const mark = b?.tradable && Number.isFinite(b.timestamp) && Math.abs(Date.now() - b.timestamp) <= 15000
@@ -178,7 +180,7 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
   });
   get('/crypto/:asset', req => crypto(req.params.asset));
   get('/weather', weatherEvents);
-  get('/weather/:slug', req => forecasts(req.params.slug));
+  get('/weather/:slug', req => forecasts(req.params.slug, { display: true, selected: req.query.outcome }));
   get('/notes/:slug', req => state.notes.filter(n => n.slug === req.params.slug));
   app.get('/api/stream/:slug', async (req, res) => {
     if (!keyId || !secretKey) throw fail('US WebSocket requires API credentials; using public REST.', 403);
@@ -280,7 +282,7 @@ export async function createUSDesk({ dataDir = process.env.US_DATA_DIR ?? './dat
   if (dist) app.use(express.static(dist));
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
-    res.status(error.status ?? 502).json({ error: error.status ? error.message : 'Request failed or the upstream feed is unavailable.' });
+    res.status(error.status ?? 502).json({ error: error.status ? error.message : 'Request failed or the upstream feed is unavailable.', retryAt: error.retryAt });
   });
   return { app, tick: () => serial(tick), start() {
     const interval = setInterval(() => {

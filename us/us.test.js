@@ -7,11 +7,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { risk } from '../desk.js';
 import { usLiveClient, usOrder, usSigner } from './live.js';
-import { isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
+import { book as usBook, cryptoDesk, displayBook, isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
 import { getFill, researchStats, settingsDefault, sizedKelly } from './risk.js';
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
+import { columns, meter, paint, panel, priceTick, trace } from './terminal-view.js';
 import { closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
 
@@ -45,6 +46,7 @@ test('US quote normalization sorts both sides, complements No depth, and refuses
 
 test('public feed honors Retry-After and avoids hammering a rate-limited gateway', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  t.mock.method(Math, 'random', () => .5);
   let responses = 0;
   const fetcher = t.mock.method(globalThis, 'fetch', async () => responses++ === 0
     ? Response.json({}, { status: 429, headers: { 'Retry-After': '2' } }) : Response.json({ ok: true }));
@@ -52,7 +54,73 @@ test('public feed honors Retry-After and avoids hammering a rate-limited gateway
   await assert.rejects(json('https://public-fixture.invalid/search'), /rate-limited/);
   assert.equal(fetcher.mock.callCount(), 1);
   t.mock.timers.tick(2000);
+  await assert.rejects(json('https://public-fixture.invalid/search'), /rate-limited/);
+  t.mock.timers.tick(750);
   assert.deepEqual(await json('https://public-fixture.invalid/book'), { ok: true });
+});
+
+test('display polls share one book for both sides, while execution cannot use an old display response', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const market = { slug: 'display-fixture', min: 1, tick: .001 };
+  const wire = { marketSlug: market.slug, bids: [], offers: [], state: 'MARKET_STATE_OPEN' };
+  const fetcher = t.mock.method(globalThis, 'fetch', async (_, options) => options.cache === 'no-store'
+    ? Response.json({}, { status: 429, headers: { 'Retry-After': '2' } }) : Response.json({ marketData: wire }));
+  const [yes, no] = await Promise.all([displayBook(market.slug + ':yes', market), displayBook(market.slug + ':no', market)]);
+  assert.ok(yes.book.tradable && no.book.tradable);
+  assert.equal(fetcher.mock.callCount(), 1);
+  await assert.rejects(usBook(market.slug + ':yes', 0, market), error =>
+    error.status === 429 && error.retryAt > Date.now() && /Rate limited by US gateway, retrying in/.test(error.message));
+  assert.equal(fetcher.mock.callCount(), 2);
+  assert.ok((await displayBook('other-fixture:yes', market)).bookIssue.retryAt > Date.now());
+  assert.equal(fetcher.mock.callCount(), 2);
+  t.mock.timers.tick(3500);
+  assert.equal((await displayBook(market.slug + ':yes', market)).book.tradable, true);
+});
+
+test('five-minute series discovery shares its listing across assets, selects the exact window and rolls over', async t => {
+  const frame = Date.parse('2031-06-09T14:00:00Z'), interval = 300000;
+  const row = (asset, start, status, prices = ['.45', '.55']) => ({ ...raw(), slug: `${asset}-fixture-${start}`,
+    status, closed: status !== 'MARKET_STATUS_OPEN',
+    marketSides: [{ long: true, price: prices[0] }, { long: false, price: prices[1] }],
+    assetPriceTerms: { marketType: 'ASSET_PRICE_MARKET_TYPE_UP_DOWN', horizon: '5m', asset: { symbol: asset },
+      windowStart: new Date(start).toISOString(), windowEnd: new Date(start + interval).toISOString() } });
+  const fetcher = t.mock.method(globalThis, 'fetch', async url => {
+    const u = new URL(url);
+    if (u.pathname === '/v1/series') return Response.json({ series: [{ slug: 'btc-updown-5m', id: '1' }, { slug: 'sol-updown-5m', id: '2' }] });
+    if (u.pathname === '/v1/events') {
+      assert.deepEqual(u.searchParams.getAll('seriesId'), ['1', '2']);
+      const max = Date.parse(u.searchParams.get('endDateMax'));
+      if (max <= frame + 1000) return Response.json({ events: [{ markets: [
+        row('btc', frame - interval, 'MARKET_STATUS_RESOLVED', ['1', '0']),
+        row('btc', frame - 2 * interval, 'MARKET_STATUS_CLOSED', ['1', '0']),
+      ] }] });
+      return Response.json({ events: [{ markets: [
+        row('btc', frame - interval, 'MARKET_STATUS_OPEN'), row('btc', frame, 'MARKET_STATUS_OPEN'),
+        row('sol', frame, 'MARKET_STATUS_OPEN'),
+        row('btc', frame + interval, max > frame + 2 * interval + 1000 ? 'MARKET_STATUS_OPEN' : 'MARKET_STATUS_CLOSED'),
+      ] }] });
+    }
+    if (u.pathname.endsWith('/book')) return Response.json({ marketData: { ...rawBook(), marketSlug: u.pathname.split('/')[3] } });
+    return Response.json({ series: [] });
+  });
+  const [btc, sol] = await Promise.all([cryptoDesk('BTC', frame + 1000), cryptoDesk('SOL', frame + 1000)]);
+  assert.equal(btc.market.slug, `btc-fixture-${frame}`);
+  assert.equal(sol.market.slug, `sol-fixture-${frame}`);
+  assert.equal(btc.nextStart, new Date(frame + interval).toISOString());
+  assert.deepEqual(btc.tape.map(t => t.result), ['Up', null]);
+  assert.equal(fetcher.mock.calls.filter(c => c.arguments[0].includes('/v1/events?')).length, 2);
+  assert.equal((await cryptoDesk('BTC', frame + interval)).market.slug, `btc-fixture-${frame + interval}`);
+});
+
+test('terminal panels fit narrow columns and ticks flash only on price changes for the same outcome', () => {
+  const rows = panel('A long title that needs clipping', [paint('東京 market price', 'mint'), meter(.4, 40, 'cyan')], 24);
+  assert.deepEqual(rows.map(columns), [24, 24, 24, 24]);
+  assert.equal(trace([1, 3, 2, 4], 3, 3).length, 3);
+  assert.equal(trace([], 3).length, 1);
+  const start = priceTick(null, .7, 'up', 100);
+  assert.equal(priceTick(start, .7, 'up', 200), start);
+  assert.deepEqual(priceTick(start, .6, 'up', 500), { key: 'up', price: .6, change: -1, until: 1900 });
+  assert.equal(priceTick(start, .4, 'down', 500).change, undefined);
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {

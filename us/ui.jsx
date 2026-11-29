@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { sizedKelly, settingsDefault } from './risk.js';
 import { strategyNames } from './strategies.js';
+import { bookPollMs, feedMessage } from './feed.js';
 import './ui.css';
 
 const tabs = [['kelly', '◈', 'Kelly'], ['research', '▤', 'Research'], ['crypto', '⌁', '5-minute Crypto'],
@@ -16,7 +17,7 @@ async function api(path, body, token) {
   const result = await fetch('/api' + path, body == null ? undefined : { method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-desk-token': token }, body: JSON.stringify(body) });
   const json = await result.json();
-  if (!result.ok) throw new Error(json.error ?? 'Request rejected.');
+  if (!result.ok) throw Object.assign(new Error(json.error ?? 'Request rejected.'), { retryAt: json.retryAt });
   return json;
 }
 
@@ -25,17 +26,22 @@ function useFeed(path, interval = 0) {
   const [revision, reload] = useState(0);
   useEffect(() => {
     if (!path) return;
-    let active = true, busy = false;
+    let active = true, busy = false, loaded = false, retryAt = 0;
     const update = async () => {
-      if (busy) return;
+      if (busy || Date.now() < retryAt || document.hidden) return;
       busy = true;
-      try { const value = await api(path); if (active) set({ path, value, error: null }); }
-      catch (error) { if (active) set({ path, value: null, error: error.message }); }
+      try { const value = await api(path); loaded = true; if (active) set({ path, value, error: null }); }
+      catch (error) {
+        retryAt = error.retryAt ?? 0;
+        if (active) set({ path, value: null, error: error.message, issue: error });
+      }
       finally { busy = false; }
     };
     update();
     const timer = interval ? setInterval(update, interval) : null;
-    return () => { active = false; clearInterval(timer); };
+    const resume = () => { if (interval || !loaded) update(); };
+    document.addEventListener('visibilitychange', resume);
+    return () => { active = false; clearInterval(timer); document.removeEventListener('visibilitychange', resume); };
   }, [path, interval, revision]);
   return { ...(state.path === path ? state : {}), reload: () => reload(n => n + 1) };
 }
@@ -75,7 +81,7 @@ function Spark({ series }) {
     <path d="M0 20H540 M0 45H540 M0 70H540" /><polyline points={points} /></svg>;
 }
 
-function Depth({ book, now }) {
+function Depth({ book, now, issue }) {
   const q = fresh(book, now) ? book : null;
   const bid = q?.bids[0], ask = q?.asks[0];
   return <Box title="Order book" tag={q ? q.source + ' · ' + clock(q.timestamp) : 'NO FRESH DATA'}>
@@ -85,7 +91,8 @@ function Depth({ book, now }) {
       <h3>{name} · contracts</h3>{levels.length ? levels.slice(0, 5).map((l, i) =>
         <div key={i}><span>{price(l.price)}</span><span>{l.size.toLocaleString()}</span></div>) : <p className="muted">Empty</p>}
     </div>)}</div>}
-    <Msg>{q && (!ask || !bid) ? 'A side is empty. New orders are refused.' : !q ? 'Waiting for a fresh quote.' : null}</Msg>
+    <Msg>{q && (!ask || !bid) ? 'A side is empty. New orders are refused.' : !q
+      ? feedMessage(issue, now) ?? (book ? 'Exchange book is stale or closed. Waiting for a fresh quote.' : 'Waiting for a fresh quote.') : null}</Msg>
   </Box>;
 }
 
@@ -132,7 +139,7 @@ function Market({ research, state, now, act }) {
   const [note, setNote] = useState(''), [forecast, setForecast] = useState('');
   const list = useFeed('/markets?q=' + encodeURIComponent(search), 0);
   const selected = (list.value ?? []).find(x => x.slug === slug) ?? (list.value ?? []).find(x => x.accepting) ?? list.value?.[0];
-  const data = useFeed(selected ? '/market/' + selected.slug + '?outcome=' + encodeURIComponent(side) : null, 2400);
+  const data = useFeed(selected ? '/market/' + selected.slug + '?outcome=' + encodeURIComponent(side) : null, bookPollMs);
   const m = data.value?.market ?? selected;
   const active = m?.outcomes.find(x => x.id === side) ?? m?.outcomes[0];
   const stream = useStream(m?.slug, state.authenticatedFeed);
@@ -149,7 +156,7 @@ function Market({ research, state, now, act }) {
       <select aria-label="Market" value={selected?.slug ?? ''} onChange={e => { setSlug(e.target.value); setSide(''); }}>
         {!list.value?.length && <option value="">No markets loaded</option>}
         {list.value?.map(m => <option key={m.slug} value={m.slug}>{m.question} · {m.slug}</option>)}</select>
-      <Msg>{list.error ?? data.error}</Msg>
+      <Msg>{feedMessage(list.issue ?? data.issue, now)}</Msg>
       {m && <><h3 className="question">{m.question}</h3><div className="stats"><Stat label="Traded notional">{usd(q?.volume ?? m.volume)}</Stat><Stat label="Taker coefficient">{pct(m.rate)}</Stat></div>
         <Field label="Outcome"><select value={active?.id ?? ''} onChange={e => setSide(e.target.value)}>
           {m.outcomes.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}</select></Field></>}
@@ -162,7 +169,7 @@ function Market({ research, state, now, act }) {
         probability: forecast === '' ? null : Number(forecast) / 100 })) { setNote(''); setForecast(''); notes.reload(); } }}>Save timestamped note</button>
       <ul>{notes.value?.map(n => <li key={n.id}>{new Date(n.time).toLocaleString()} · {n.text}{n.probability != null && ' · ' + pct(n.probability)}</li>)}</ul>
     </Box>}
-  </div><div><Depth book={q} now={now} />
+  </div><div><Depth book={q} now={now} issue={data.value?.bookIssue ?? data.issue} />
     <Box title="Price history" tag={history.length ? `LAST ${price(history.at(-1).p)} · ${clock(history.at(-1).t * 1000)}` : 'NO OBSERVATIONS'}>
       <Spark series={history.map(x => x.p)} />
     </Box>
@@ -176,18 +183,21 @@ function Crypto({ state, now, act }) {
   const [asset, setAsset] = useState('BTC'), [side, setSide] = useState('Up'), [rule, setRule] = useState(strategyNames[0]);
   const [p, setP] = useState('70'), [budget, setBudget] = useState('10'), [take, setTake] = useState('20'), [stop, setStop] = useState('15');
   const [min, setMin] = useState('10'), [max, setMax] = useState('120');
-  const feed = useFeed('/crypto/' + asset, 2500), d = feed.value, m = d?.market;
+  const feed = useFeed('/crypto/' + asset, bookPollMs), d = feed.value;
+  const m = now < Date.parse(d?.end) ? d?.market : null;
   const stream = useStream(m?.slug, state.authenticatedFeed);
   const outcome = m?.outcomes.find(o => o.name === side);
   const get = o => fresh(stream.books?.[o.id], now) ? stream.books[o.id] : d?.books[m.outcomes.indexOf(o)];
-  const resolved = d?.tape.filter(x => x.result) ?? [], seconds = Math.max(0, Math.ceil((Date.parse(d?.end) - now) / 1000));
+  const resolved = d?.tape.filter(x => x.result) ?? [], seconds = m ? Math.max(0, Math.ceil((Date.parse(d.end) - now) / 1000)) : null;
+  const spotTime = now - d?.spotTime <= 20000 ? d?.spotTime : null;
   return <div className="grid"><div><Box title="Five-minute contracts" tag="EXCHANGE DISCOVERY">
     <div className="fields"><Field label="Asset"><select value={asset} onChange={e => setAsset(e.target.value)}>
       {['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE', 'BNB'].map(a => <option key={a}>{a}</option>)}</select></Field>
     <Field label="Outcome"><select value={side} onChange={e => setSide(e.target.value)}><option>Up</option><option>Down</option></select></Field></div>
-    <Msg>{feed.error ?? d?.unavailable}</Msg>
+    <Msg>{feedMessage(feed.issue ?? d?.discoveryIssue, now) ?? d?.unavailable ?? (d && !m ? 'Checking the new window…' : null)}</Msg>
     <div className="stats"><Stat label="Window remaining">{Number.isFinite(seconds) ? seconds + 's' : '—'}</Stat>
-      <Stat label={'Price to beat · ' + clock(d?.from)}>{usd(d?.target)}</Stat><Stat label={(d?.index ?? 'Reference') + ' · ' + clock(d?.spotTime)}>{usd(d?.spot)}</Stat></div>
+      <Stat label={'Price to beat · ' + clock(m && d?.from)}>{usd(m ? d?.target : null)}</Stat><Stat label={(d?.index ?? 'Reference') + ' · ' + clock(spotTime)}>{usd(spotTime ? d?.spot : null)}</Stat>
+      <Stat label="Next listed window">{clock(d?.nextStart)}</Stat></div>
     <ul>{m?.outcomes.map(o => {
       const b = get(o), q = fresh(b, now) ? b : null;
       return <li key={o.id}>{o.name} · {price(q?.bids[0]?.price)} bid / {price(q?.asks[0]?.price)} ask · {clock(q?.timestamp)}</li>;
@@ -204,7 +214,7 @@ function Crypto({ state, now, act }) {
         minSeconds: Number(min), maxSeconds: Number(max), confirm: 'ARM ' + state.mode.toUpperCase() }, 'ARM ' + state.mode.toUpperCase())}>
         {state.automation ? 'Disarm strategy' : 'Arm strategy'}</button>
     </Box>
-  </div><div><Depth book={outcome && get(outcome)} now={now} />
+  </div><div><Depth book={outcome && get(outcome)} now={now} issue={d?.bookIssue ?? d?.discoveryIssue ?? feed.issue} />
     <Box title="Window results" tag={`UP RATE ${resolved.length ? pct(resolved.filter(t => t.result === 'Up').length / resolved.length) : '—'}`}>
       <ul>{d?.tape.map(t => <li key={t.start}>{clock(t.start)} · {t.result ?? 'Unresolved'}</li>)}</ul>
     </Box><Box title="Reference indicators" tag={clock(d?.spotTime)}>
@@ -217,14 +227,14 @@ function Crypto({ state, now, act }) {
 function Weather({ state, now, act }) {
   const [slug, setSlug] = useState(''), [pick, setPick] = useState('');
   const events = useFeed('/weather'), event = slug || events.value?.[0]?.slug;
-  const feed = useFeed(event ? '/weather/' + event : null, 4000);
+  const feed = useFeed(event ? '/weather/' + event + '?outcome=' + encodeURIComponent(pick) : null, bookPollMs);
   const d = feed.value, selection = d?.buckets.find(x => x.outcome === pick) ?? d?.buckets[0];
   const stream = useStream(selection?.market.slug, state.authenticatedFeed), ws = stream.books?.[selection?.outcome];
   const q = fresh(ws, now) ? ws : selection?.quote;
   return <div className="grid"><div><Box title="Daily high forecasts" tag="GFS ENSEMBLE + NWS">
     <select aria-label="Weather event" value={event ?? ''} onChange={e => { setSlug(e.target.value); setPick(''); }}>
       {events.value?.map(x => <option key={x.slug} value={x.slug}>{x.title}</option>)}</select>
-    <Msg>{events.error ?? feed.error}</Msg>
+    <Msg>{feedMessage(events.issue ?? feed.issue, now)}</Msg>
     {d && <><p className="muted">{d.date} · Settlement station {d.station} · {d.members} complete members</p>
       <table><thead><tr><th>Bucket</th><th>GFS</th><th>Yes ask</th><th>Updated</th></tr></thead><tbody>{d.buckets.map(x => {
         const b = x === selection ? q : x.quote, valid = fresh(b, now);
@@ -232,15 +242,19 @@ function Weather({ state, now, act }) {
           <td>{pct(x.probability)}</td><td>{price(valid ? b.asks[0]?.price : null)}</td><td>{valid ? clock(b.timestamp) : '—'}</td></tr>;
       })}</tbody></table></>}
     </Box>{selection && <Ticket desk="weather" market={selection.market} outcome={selection.outcome} event={event}
-      quote={q} now={now} state={state} act={act} modelProbability={selection.probability} />}</div><Depth book={q} now={now} /></div>;
+      quote={q} now={now} state={state} act={act} modelProbability={selection.probability} />}</div><Depth book={q} now={now} issue={selection?.bookIssue ?? feed.issue} /></div>;
 }
 
 function Ledger({ state, act }) {
-  const marks = useFeed('/marks', 4500);
+  const [page, setPage] = useState(0);
+  const lastPage = Math.max(0, Math.ceil(state.trades.length / 15) - 1), currentPage = Math.min(page, lastPage);
+  const rows = state.trades.slice(currentPage * 15, currentPage * 15 + 15);
+  const ids = rows.filter(t => t.status === 'filled').map(t => t.id);
+  const marks = useFeed(ids.length ? '/marks?ids=' + ids.join(',') : null, bookPollMs);
   return <><Box title="Paper equity" tag="REALIZED P&L"><Spark series={[state.settings.bankroll, ...(state.equity ?? []).map(x => x.equity)]} /></Box>
     <Box title="Orders and lots" tag={`${state.trades?.length ?? 0} RECORDS`}><div className="scroll"><table>
       <thead><tr><th>Market / lot</th><th>Mode</th><th>Status</th><th>Fill</th><th>Fees</th><th>Cost</th><th>P&L</th><th>Action</th></tr></thead>
-      <tbody>{state.trades?.map(t => <tr key={t.id}><td>{t.question}<small>{t.side} · {t.shares} · {clock(t.created)}</small></td>
+      <tbody>{rows.map(t => <tr key={t.id}><td>{t.question}<small>{t.side} · {t.shares} · {clock(t.created)}</small></td>
         <td>{t.mode}</td><td>{t.exit && t.status === 'filled' ? 'Exit pending' : t.status}</td>
         <td>{price(t.fillPrice)}{t.filledAt && <small>{clock(t.filledAt)}</small>}{t.exitPrice != null && <small>Exit {price(t.exitPrice)} · {clock(t.settledAt)}</small>}</td>
         <td>{usd(t.fees, 8)}{t.exitFees != null && <small>Exit {usd(t.exitFees, 8)}</small>}</td>
@@ -249,7 +263,9 @@ function Ledger({ state, act }) {
         <td>{t.status === 'open' && <button onClick={() => act('/cancel', { id: t.id })}>Cancel</button>}
           {t.status === 'filled' && !t.exit && t.mode === state.mode && <button onClick={() => act('/close',
             { id: t.id, expectedMode: state.mode, confirm: 'CLOSE LIVE LOT' }, state.mode === 'live' ? 'CLOSE LIVE LOT' : null)}>Cash out</button>}</td>
-      </tr>)}</tbody></table>{!state.trades?.length && <p className="muted">No orders in this ledger.</p>}</div></Box></>;
+      </tr>)}</tbody></table>{!rows.length && <p className="muted">No orders in this ledger.</p>}</div>
+      {lastPage > 0 && <div className="inline"><button disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
+        <span>Page {currentPage + 1} of {lastPage + 1}</span><button disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}>Next</button></div>}</Box></>;
 }
 
 function Risk({ state, act }) {

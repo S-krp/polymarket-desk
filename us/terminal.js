@@ -5,6 +5,8 @@ import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
 import { sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
+import { bookPollMs, feedMessage } from './feed.js';
+import { clean, clip, columns, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
 if (!input.isTTY || !output.isTTY) {
@@ -16,29 +18,21 @@ const server = desk.start();
 await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 const tabs = ['Kelly', 'Research', '5-minute Crypto', 'Weather', 'Ledger', 'Risk'];
-const colors = { mint: '94;228;196', ink: '225;238;242', soft: '139;166;177', line: '51;86;96', amber: '255;181;121' };
-const paint = (s, color = 'ink') => `\x1b[38;2;${colors[color]}m${s}\x1b[0m`;
-const clean = s => String(s ?? '—').replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
-const clip = (s, w) => Array.from(clean(s)).slice(0, w).join('').padEnd(w);
 const cash = (n, digits = 2) => Number.isFinite(n) ? n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: digits }) : '—';
 const pct = n => Number.isFinite(n) ? (100 * n).toFixed(2) + '%' : '—';
 const quote = n => Number.isFinite(n) ? Number((100 * n).toFixed(6)) + '¢' : '—';
 const clock = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
-const spark = values => {
-  if (values.length < 2) return 'Not enough observations';
-  const lo = Math.min(...values), hi = Math.max(...values);
-  return values.map(v => '▁▂▃▄▅▆▇█'[Math.round((v - lo) / (hi - lo || 1) * 7)]).join('');
-};
 const fresh = b => b?.tradable && Number.isFinite(b.timestamp) && Math.abs(Date.now() - b.timestamp) <= 15000;
 
 let tab = 0, asset = 'BTC', state, markets, selected, side, weatherList, weatherSlug, weather, crypto, data, notes, marks;
-let notice = '', query = '', polling = false, editing = false, stopping = false, stream, streamSlug, books = {}, prints = [];
+let notice = '', query = '', polling = false, editing = false, stopping = false, stream, streamSlug, books = {}, prints = [], pollIssue;
 let entry = { probability: .65, limit: null, orderType: 'limit', budget: null, bankroll: null, takeProfit: null, stopLoss: null };
+let ticks = {};
 async function api(path, body) {
   const response = await fetch(base + '/api' + path, body == null ? undefined : { method: 'POST',
     headers: { origin: base, 'Content-Type': 'application/json', 'x-desk-token': state.token }, body: JSON.stringify(body) });
   const row = await response.json();
-  if (!response.ok) throw new Error(row.error ?? 'The request was rejected.');
+  if (!response.ok) throw Object.assign(new Error(row.error ?? 'The request was rejected.'), { retryAt: row.retryAt });
   return row;
 }
 function stopStream() {
@@ -78,15 +72,17 @@ function watch(slug) {
 }
 
 function focus() {
-  const m = tab === 2 ? crypto?.market : tab === 3 ? weather?.buckets.find(x => x.outcome === side)?.market ?? weather?.buckets[0]?.market : data?.market;
+  const bucket = tab === 3 ? weather?.buckets.find(x => x.outcome === side) ?? weather?.buckets[0] : null;
+  const m = tab === 2 ? (Date.now() < Date.parse(crypto?.end) ? crypto?.market : null) : tab === 3 ? bucket?.market : data?.market;
   const outcome = tab === 3 ? m?.outcomes.find(o => o.id.endsWith(':yes')) : m?.outcomes.find(x => x.id === side) ?? m?.outcomes[0];
   const snapshot = tab === 2 ? crypto?.books[m?.outcomes.indexOf(outcome)] : tab === 3
     ? weather?.buckets.find(b => b.outcome === outcome?.id)?.quote : data?.book;
   const ws = books[outcome?.id];
-  return { m, outcome, book: fresh(ws) ? ws : fresh(snapshot) ? snapshot : null };
+  const issue = (tab === 2 ? crypto?.bookIssue ?? crypto?.discoveryIssue : tab === 3 ? bucket?.bookIssue : data?.bookIssue) ?? pollIssue;
+  return { m, outcome, book: fresh(ws) ? ws : fresh(snapshot) ? snapshot : null, snapshot, issue };
 }
 async function poll() {
-  if (polling || stopping) return;
+  if (polling || stopping || (pollIssue?.retryAt ?? 0) > Date.now()) return;
   polling = true;
   const before = tab;
   try {
@@ -106,13 +102,17 @@ async function poll() {
     } else if (tab === 3) {
       weatherList ??= await api('/weather');
       weatherSlug ??= weatherList[0]?.slug;
-      const fetched = weatherSlug ? await api('/weather/' + weatherSlug) : null;
+      const fetched = weatherSlug ? await api('/weather/' + weatherSlug + '?outcome=' + encodeURIComponent(side ?? '')) : null;
       if (before === tab) { weather = fetched; watch(focus().m?.slug); }
     } else {
       stopStream();
-      if (tab === 4) marks = await api('/marks');
+      if (tab === 4) {
+        const ids = state.trades.slice(0, 15).filter(t => t.status === 'filled').map(t => t.id);
+        marks = ids.length ? await api('/marks?ids=' + ids.join(',')) : {};
+      }
     }
-  } catch (e) { notice = e.message; }
+    if (before === tab) pollIssue = null;
+  } catch (e) { if (before === tab) pollIssue = e; }
   finally { polling = false; render(); }
 }
 
@@ -127,62 +127,119 @@ function ticket() {
 }
 function render() {
   if (editing || stopping) return;
-  const width = Math.min(145, output.columns || 108), inner = width - 4;
+  const now = Date.now();
+  const width = Math.max(1, Math.min(148, (output.columns || 108) - 1)), height = Math.max(1, (output.rows || 38) - 1);
+  const compact = width < 78;
+  const short = height < 28;
   const rows = [];
-  const box = (title, lines) => {
-    const header = '── ' + clean(title) + ' ';
-    rows.push(paint('╭' + header + '─'.repeat(Math.max(0, width - 2 - header.length)) + '╮', 'line'));
-    for (const line of lines) rows.push(paint('│ ', 'line') + paint(clip(line, inner), 'ink') + paint(' │', 'line'));
-    rows.push(paint('╰' + '─'.repeat(width - 2) + '╯', 'line'));
-  };
-  rows.push(paint('  ◈  P O L Y M A R K E T   U S    /    EXECUTION DESK', 'mint'));
-  rows.push(paint('     LIVE EXCHANGE DATA   ·   LOCAL WORKSPACE   ·   ' + (state?.mode ?? 'paper').toUpperCase(), 'soft'), '');
-  rows.push(tabs.map((t, i) => paint(` ${i + 1} ${t.toUpperCase()} `, tab === i ? 'mint' : 'soft')).join(''));
-  box('RISK MONITOR', [`ROOM ${cash(state?.limits.available)}   RESERVED ${cash(state?.limits.reserved)}   GROSS LOSS ${cash(state?.limits.losses)}   ${state?.killed || state?.limits.halted ? 'CIRCUIT OPEN' : 'CIRCUIT READY'}`]);
+  const box = (title, lines) => rows.push(...panel(title, lines, width));
+  const mode = state?.mode === 'live' ? paint(' ● LIVE ', 'amber', 'down') : paint(' ● PAPER ', 'mint', 'up');
+  const rowGap = '   ';
+  const circuitOpen = state?.killed || state?.limits.halted;
+  const header = width < 24 ? [paint('◈ PM US', 'mint') + ' ' + mode]
+    : [pad(paint(' ◈ POLYMARKET US', 'mint', 'panel') + (compact ? '' : paint(' / EXECUTION DESK', 'cyan', 'panel')),
+      width - columns(mode)) + mode,
+    tabs.map((t, i) => paint(` ${i + 1} ${compact ? ['K', 'R', '5m', 'W', 'L', 'X'][i] : t.toUpperCase()} `,
+      tab === i ? 'mint' : 'soft', tab === i ? 'active' : '')).join(''),
+    [metric('ROOM', cash(state?.limits.available)), metric('RESERVED', cash(state?.limits.reserved), 'cyan'),
+      ...(!compact ? [metric('GROSS LOSS', cash(state?.limits.losses), 'amber')] : []),
+      paint(circuitOpen ? '■ CIRCUIT OPEN' : '● CIRCUIT READY', circuitOpen ? 'rose' : 'mint')].join(rowGap)];
+  if (width < 24) {
+    output.write('\x1b[H\x1b[2J' + [...header, paint('1–6 desks · q quit', 'cyan')].slice(0, height).map(line => clip(line, width)).join('\r\n'));
+    return;
+  }
   if (tab < 4) {
     const { m, outcome, book, probability, calc, ref } = ticket();
-    const marketLabel = m?.question ?? (tab === 2 ? crypto?.unavailable : 'Discovering Polymarket US markets…');
-    box(tabs[tab] + ' / MARKET', [marketLabel,
-      `OUTCOME ${outcome?.name ?? '—'}   TRADED NOTIONAL ${cash(book?.volume ?? m?.volume)}   FEE COEFFICIENT ${pct(m?.rate)}`,
-      ...(tab === 2 ? [`${asset}  ${clock(crypto?.from)}–${clock(crypto?.end)}   LEFT ${crypto?.end ? Math.max(0, Math.ceil((Date.parse(crypto.end) - Date.now()) / 1000)) + 's' : '—'}   TO BEAT ${cash(crypto?.target)}   INDEX ${cash(crypto?.spot)} @ ${clock(crypto?.spotTime)}`,
-        `RESULTS ${crypto?.tape.map(x => clock(x.start) + ' ' + (x.result ?? '—')).join(' · ') || '—'}`,
-        `STRATEGY ${state?.automation?.strategy ?? 'DISARMED'} · ${state?.automation?.message ?? 'No active rule'}`] : []),
-      ...(tab === 3 ? [`NWS ${weather?.station ?? '—'} · GFS ${weather?.members ?? 0} ensemble members   ${weather?.date ?? ''}`,
-        ...((weather?.buckets ?? []).map(b => `${b.label}   GFS ${pct(b.probability)}   ASK ${quote(fresh(b.quote) ? b.quote.asks[0]?.price : null)} @ ${clock(fresh(b.quote) ? b.quote.timestamp : null)}`))] : [])]);
     const bid = book?.bids[0]?.price, ask = book?.asks[0]?.price;
-    box(`ORDER BOOK / ${book ? book.source + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA'}`, [
-      `BID ${quote(bid)}     ASK ${quote(ask)}     SPREAD ${quote(bid != null && ask != null ? ask - bid : null)}`,
-      ...Array.from({ length: 3 }, (_, i) => `  ▰ ${quote(book?.bids[i]?.price)} × ${book?.bids[i]?.size ?? '—'}    ▱ ${quote(book?.asks[i]?.price)} × ${book?.asks[i]?.size ?? '—'}`),
-      `${bid == null || ask == null ? 'Execution blocked: empty side or missing quote' : 'Every order refreshes REST before execution'}`,
-    ]);
-    box('FEE-ADJUSTED TICKET', [`${entry.orderType.toUpperCase()} ${quote(ref)}   P ${pct(probability)}   RAW ${pct(calc.raw)}   NET ${pct(calc.net)}   FEE/SHARE ${quote(calc.fee)}`,
-      `FULL KELLY ${pct(calc.fraction)} × ${pct(state?.settings.kellyFraction)}   CAP ${cash(calc.stake)}   ${calc.eligible ? 'EDGE CLEARED' : 'NO SUGGESTION'}`]);
-    if (tab < 2) {
-      const history = data?.history ?? [];
-      box('PRICE HISTORY / ' + (history.length ? quote(history.at(-1).p) + ' @ ' + clock(history.at(-1).t * 1000) : 'NO OBSERVATIONS'),
-        [spark(history.slice(-80).map(x => x.p))]);
+    const { snapshot, issue } = focus();
+    const marketLabel = m?.question ?? (tab === 2 ? crypto?.unavailable ?? 'Checking for the current exchange window…' : 'Discovering Polymarket US markets…');
+    const spot = now - crypto?.spotTime <= 20000 ? crypto?.spot : null;
+    const position = outcome?.id;
+    ticks.bid = priceTick(ticks.bid, bid, 'bid:' + position, now);
+    ticks.ask = priceTick(ticks.ask, ask, 'ask:' + position, now);
+    ticks.spot = priceTick(ticks.spot, tab === 2 ? spot : null, 'spot:' + asset, now);
+    const flash = (label, rendered, tick, tone) => metric(label, tick.until > now && tick.change
+      ? paint(tick.change > 0 ? '▲ ' + rendered : '▼ ' + rendered, tick.change > 0 ? 'mint' : 'rose', tick.change > 0 ? 'up' : 'down')
+      : rendered, tone);
+    const timeLeft = m && tab === 2 ? Math.max(0, Date.parse(crypto.end) - now) / 1000 : null;
+    const clockLeft = timeLeft == null ? '—' : `${Math.floor(timeLeft / 60)}:${String(Math.floor(timeLeft % 60)).padStart(2, '0')}`;
+    const marketLines = [paint(clean(marketLabel), 'ink'), [metric('SIDE', outcome?.name ?? '—'),
+      metric('NOTIONAL', cash(book?.volume ?? m?.volume), 'cyan'), metric('TAKER', pct(m?.rate), 'amber')].join(rowGap)];
+    if (tab === 2) {
+      marketLines.push([metric(asset + ' LEFT', clockLeft, timeLeft < 20 ? 'rose' : 'amber'),
+        meter(timeLeft / 300, compact ? 7 : 18, timeLeft < 20 ? 'rose' : 'violet'),
+        metric('NEXT', clock(crypto?.nextStart), 'cyan')].join('  '));
+      marketLines.push([flash('INDEX', cash(spot), ticks.spot, 'cyan'), paint('@ ' + clock(spot == null ? null : crypto?.spotTime), 'soft'),
+        metric('TO BEAT', cash(m ? crypto?.target : null), 'amber')].join('  '));
     }
+    if (tab === 3) marketLines.push(metric('NWS', weather?.station ?? '—') + rowGap + metric('GFS MEMBERS', weather?.members ?? 0, 'violet'));
+    box(tabs[tab] + ' / MARKET', marketLines);
+    const two = width >= 105 && !short;
+    const depthWidth = two ? Math.floor((width - 2) / 2) : width;
+    const sideWidth = width - depthWidth - 2;
+    const depths = [...(book?.bids ?? []).slice(0, 5), ...(book?.asks ?? []).slice(0, 5)];
+    const maxSize = Math.max(1, ...depths.map(l => l.size));
+    const qty = n => n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+    const levelWidth = Math.floor((depthWidth - 7) / 2), barWidth = Math.max(0, levelWidth - 20);
+    const level = (q, tone) => q ? paint(pad(quote(q.price) + ' × ' + qty(q.size), Math.min(19, levelWidth)), tone)
+      + (barWidth ? ' ' + meter(q.size / maxSize, barWidth, tone) : '') : paint('—', 'soft');
+    const depthRows = [
+      [flash('BID', quote(bid), ticks.bid, 'mint'), flash('ASK', quote(ask), ticks.ask, 'rose'),
+        metric('SPR', quote(bid != null && ask != null ? ask - bid : null), 'cyan')].join('  '),
+      ...(book ? [pad(paint('BID DEPTH', 'mint'), levelWidth) + ' │ ' + paint('ASK DEPTH', 'rose'),
+        ...Array.from({ length: Math.min(short ? 2 : 5, Math.max(book.bids.length, book.asks.length)) }, (_, i) =>
+          pad(level(book.bids[i], 'mint'), levelWidth) + ' │ ' + level(book.asks[i], 'rose'))] : []),
+      bid == null || ask == null ? paint(feedMessage(issue, now) ?? (snapshot ? 'Book stale, closed, or one side empty.' : 'No fresh quote. Execution blocked.'), 'amber')
+        : paint('✓ Fresh REST required before each order', 'soft')];
+    const history = data?.history ?? [];
+    const series = tab === 2 ? (crypto?.candles ?? []).map(c => Number(c.close)) : history.map(x => x.p);
+    const chartTitle = tab === 2 ? 'REFERENCE INDEX / ' + clock(spot == null ? crypto?.candles?.at(-1)?.timestamp * 1000 : crypto?.spotTime)
+      : 'PRICE HISTORY / ' + (history.length ? quote(history.at(-1).p) + ' @ ' + clock(history.at(-1).t * 1000) : 'NO OBSERVATIONS');
+    const tape = (crypto?.tape ?? []).filter(t => t.result);
+    const base = tape.length ? tape.filter(t => t.result === 'Up').length / tape.length : null;
+    const chartRows = w => [...trace(series, w - 4, compact ? 2 : 3, tab === 2 ? 'violet' : 'cyan'),
+      ...(tab === 2 ? [metric('UP BASE RATE', pct(base)) + '  ' + paint('N=' + tape.length, 'soft'),
+        (crypto?.tape ?? []).slice(0, Math.max(1, Math.floor((w - 4) / 9))).map(t => paint(
+          clock(t.start).slice(0, 5) + (t.result === 'Up' ? ' ▲' : t.result === 'Down' ? ' ▼' : ' ·'),
+          t.result === 'Up' ? 'mint' : t.result === 'Down' ? 'rose' : 'soft')).join('  ')] : [])];
+    const bookTitle = 'ORDER BOOK / ' + (book ? book.source + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA');
+    if (two && tab !== 3) {
+      const a = panel(bookTitle, depthRows, depthWidth), b = panel(chartTitle, chartRows(sideWidth), sideWidth);
+      for (let i = 0; i < Math.max(a.length, b.length); i++) rows.push(pad(a[i] ?? '', depthWidth) + '  ' + (b[i] ?? ''));
+    } else {
+      box(bookTitle, depthRows);
+      if (!short && tab !== 3) box(chartTitle, chartRows(width));
+    }
+    box('FEE-ADJUSTED TICKET', [[metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('P', pct(probability)),
+      metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
+    [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet'), metric('CAP', cash(calc.stake)),
+      metric('FEE/SH', quote(calc.fee), 'amber')].join('  '),
+    ...(tab === 2 && !short ? [metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '
+      + clean(state?.automation?.message ?? 'No active rule')] : [])]);
     if (tab === 1) box('NOTES / RECENT PRINTS', [
       `BRIER ${state?.calibration.brier?.toFixed(4) ?? '—'} · N=${state?.calibration.count ?? 0}`,
-      ...(notes ?? []).slice(0, 3).map(n => `${clock(n.time)}  ${n.text}`),
+      ...(notes ?? []).slice(0, 3).map(n => `${clock(n.time)}  ${clean(n.text)}`),
       ...(prints.length ? prints : book?.lastTrade ? [book.lastTrade] : []).map(t =>
         `${clock(t.time)}  ${quote(outcome?.id.endsWith(':yes') ? t.price : 1 - t.price)} × ${t.size}`),
     ]);
   } else if (tab === 4) {
-    box('PAPER EQUITY / REALIZED P&L', [spark([state?.settings.bankroll, ...(state?.equity ?? []).slice(-79).map(x => x.equity)].filter(Number.isFinite))]);
+    const equity = [state?.settings.bankroll, ...(state?.equity ?? []).map(x => x.equity)].filter(Number.isFinite);
+    box('PAPER EQUITY / REALIZED P&L', [metric('VIRTUAL EQUITY', cash(equity.at(-1)), 'violet'),
+      ...trace(equity, width - 4, compact ? 2 : 4, 'violet')]);
     box('ORDER LEDGER', (state?.trades ?? []).slice(0, 15).map(t =>
-      `${t.mode}  ${t.status}  ${t.side} × ${t.shares}  FILL ${quote(t.fillPrice)} @ ${clock(t.filledAt ?? t.created)}  FEE ${cash(t.fees, 8)}  COST ${cash(t.cost)}  P&L ${cash(t.pnl ?? marks?.[t.id]?.pnl)}  ${t.question}`));
+      `${t.mode}  ${t.status}  ${t.side} × ${t.shares}  FILL ${quote(t.fillPrice)} @ ${clock(t.filledAt ?? t.created)}  FEE ${cash(t.fees, 8)}  COST ${cash(t.cost)}  P&L ${cash(t.pnl ?? marks?.[t.id]?.pnl)}  ${clean(t.question)}`));
   } else {
     box('RISK SETTINGS', [`Bankroll ${cash(state?.settings.bankroll)}   Max bet ${cash(state?.settings.maxBet)}   Daily gross cap ${cash(state?.settings.dailyLoss)}`,
       `Minimum net edge ${state?.settings.edge ?? '—'} points   Kelly multiplier ${pct(state?.settings.kellyFraction)}`,
       `Pending live reconciliations ${state?.pendingLive ?? 0}   Feed ${state?.authenticatedFeed ? 'Authenticated WS + REST' : 'Public REST'}`]);
   }
-  if (notice) rows.push(paint('  ' + clip(notice, width - 2), 'amber'));
-  rows.push(paint('  1–6 desks · s search / asset · m market/contract · o outcome · e edit · p place · n note · a strategy', 'soft'),
-    paint('  c cash out · d cancel · l mode · x kill switch · q quit', 'soft'));
-  const maxLines = output.rows || 38;
-  const visible = rows.length > maxLines ? [...rows.slice(0, maxLines - 2), ...rows.slice(-2)] : rows;
-  output.write('\x1b[H\x1b[2J' + visible.join('\r\n'));
+  const message = tab >= 4 ? feedMessage(pollIssue, now) ?? notice : notice;
+  const footer = [...(message ? [paint('  ' + clean(message), 'amber')] : []),
+    paint(compact ? '  1–6 desks · s search · e edit · p place' : '  1–6 desks · s search / asset · m market · o side · e edit · p place · n note · a strategy', 'cyan'),
+    paint(compact ? '  c cash out · x kill · q quit' : '  c cash out · d cancel · l mode · x kill switch · q quit', 'soft')];
+  const visible = height < header.length + footer.length ? [...header, ...footer].slice(0, height)
+    : [...header, ...rows.slice(0, height - header.length - footer.length), ...footer];
+  output.write('\x1b[H' + visible.map(line => '\x1b[2K' + clip(line, width)).join('\r\n') + '\x1b[J');
 }
 
 async function ask(rl, label, fallback = '') {
@@ -242,7 +299,8 @@ async function command(key) {
       entry = { ...entry, ...fields };
     } else if (key === 'p' && [0, 2, 3].includes(tab)) {
       const { m, outcome, calc, ref, probability, book } = ticket();
-      if (!m?.accepting || !outcome || !book?.asks.length || !book?.bids.length || !calc.eligible || !(calc.stake > 0)) throw new Error('Ticket has no eligible executable order.');
+      if (!m?.accepting || !outcome || !book?.asks.length || !book?.bids.length || !calc.eligible || !(calc.stake > 0))
+        throw new Error(feedMessage(focus().issue) ?? 'Ticket has no eligible executable order.');
       const confirm = state.mode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
       if (await ask(rl, 'Type ' + confirm) !== confirm) return;
       const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, slug: m.slug, outcome: outcome.id,
@@ -293,6 +351,7 @@ async function quit() {
   if (stopping) return;
   stopping = true;
   clearInterval(updates);
+  clearInterval(animation);
   stopStream();
   input.setRawMode(false);
   output.write('\x1b[?25h\x1b[?1049l');
@@ -307,7 +366,7 @@ input.on('keypress', (str, key) => {
   if (editing) return;
   if (str === 'q') { quit(); return; }
   if (/^[1-6]$/.test(str)) {
-    tab = Number(str) - 1; side = null; notice = ''; stopStream();
+    tab = Number(str) - 1; side = null; notice = ''; pollIssue = null; stopStream();
     entry = { ...entry, orderType: tab <= 1 ? 'limit' : 'market', limit: null };
     render();
     poll();
@@ -316,6 +375,7 @@ input.on('keypress', (str, key) => {
 process.on('SIGTERM', quit);
 process.on('SIGINT', quit);
 output.on('resize', render);
-const updates = setInterval(() => { render(); poll(); }, 2500);
+const updates = setInterval(poll, bookPollMs);
+const animation = setInterval(render, 250);
 render();
 poll();
