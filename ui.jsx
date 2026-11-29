@@ -419,8 +419,10 @@ function App() {
     return () => removeEventListener('hashchange', onHash);
   }, []);
   async function act(path, body, success, confirmation) {
-    if (pending || !state.token || (confirmation && !window.confirm(confirmation))) return null;
-    setPending(true); setBanner(null);
+    const stopLive = path === '/mode' && body.confirm === 'PAPER';
+    if ((pending && !stopLive) || !state.token || (confirmation && !window.confirm(confirmation))) return null;
+    if (!stopLive) setPending(true);
+    setBanner(null);
     try {
       const payload = path === '/trade' ? { ...body, expectedMode: state.mode,
         confirm: state.mode === 'live' && confirmation ? 'SEND LIVE ORDER' : undefined } : body;
@@ -429,7 +431,7 @@ function App() {
       feed.reload();
       return result;
     } catch (error) { setBanner({ message: error.message, error: true }); return null; }
-    finally { setPending(false); }
+    finally { if (!stopLive) setPending(false); }
   }
   const desc = { kelly: 'Turn a probability view into a fee-aware position size. Submit one limit order at a time.',
     research: 'Explore current market pricing, review the depth and recent activity, and record your thesis.',
@@ -447,7 +449,7 @@ function App() {
     <div className="side-foot"><strong><i/> LOCAL WORKSPACE</strong><span>Polymarket international</span><span>Polygon · chain 137</span></div>
   </aside><main><header className="top"><span>TERMINAL <b>/</b> {modeNames[tab][1].toUpperCase()}</span>
     <div className="actions"><span className={'status ' + (live ? 'real' : '')}><i/>{live ? 'LIVE TRADING' : 'PAPER MODE'}</span>
-      <button className={live ? 'danger' : ''} disabled={pending || !state.token} onClick={() => act('/mode', { confirm: live ? 'PAPER' : 'ENABLE LIVE' },
+      <button className={live ? 'danger' : ''} disabled={!state.token || (!live && pending)} onClick={() => act('/mode', { confirm: live ? 'PAPER' : 'ENABLE LIVE' },
         live ? 'Live ordering disabled.' : 'Live trading enabled.', live ? null : 'Enable orders that spend real pUSD? This does not arm any automation.')}>{live ? 'Disable live' : 'Enable live'}</button></div>
   </header>
     <div className="content"><div className="heading"><p>{modeNames[tab][2]}</p><h1>{modeNames[tab][1]}</h1><span>{desc[tab]}</span></div>

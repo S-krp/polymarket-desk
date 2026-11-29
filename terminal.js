@@ -76,6 +76,7 @@ let state = { mode: 'paper', settings: defaults, wallet: {}, limits: {}, trades:
 let view = 'kelly', asset = 'BTC', event, slug, outcome, search = '', found, marketInfo, crypto, weather, events, notes, balances;
 let config = { probability: 65, limit: null, bankroll: null, side: 'Up', spend: 10 };
 let notice = 'Paper mode is active. Press ? for keyboard help.', prompt, busy = false, help = false, quit = false, secret;
+let stoppingLive = false;
 let liveKey, socket, wsOpen = false, wsData = {}, wsLast = 0, polling = false;
 
 async function api(path, payload) {
@@ -355,7 +356,7 @@ function render() {
   if (help) {
     body = box('KEYBOARD / WORKSPACE GUIDE', [
       ...tabs.map((tab, i) => styl((i + 1) + ' ' + names[tab].padEnd(13) + ' ', 'aqua', true) + clip(keys[tab], w - 20)),
-      '', row('l switch paper/live · x stop automation · Esc dismiss prompt/help/export · q quit', 'muted'),
+      '', row('l switch paper/live · Ctrl+L emergency live stop · x stop automation · Esc dismiss prompt/help/export · q quit', 'muted'),
       row('Use arrow keys in selections; Enter confirms; masked fields are never logged.', 'muted'),
     ], w);
   } else body = view === 'kelly' || view === 'research' ? marketPanels(w) : view === 'crypto' ? cryptoPanels(w)
@@ -550,13 +551,9 @@ async function walletAction(ch) {
 
 async function action(ch) {
   if (ch === 'l') {
-    if (state.mode === 'paper') {
-      await confirm('Enable LIVE trading with real pUSD');
-      await api('/mode', { confirm: 'ENABLE LIVE' });
-      return 'Live enabled. Automation is not armed.';
-    }
-    await api('/mode', { confirm: 'PAPER' });
-    return 'Live stopped. Check the ledger for any unresolved orders.';
+    await confirm('Enable LIVE trading with real pUSD');
+    await api('/mode', { confirm: 'ENABLE LIVE' });
+    return 'Live enabled. Automation is not armed.';
   }
   if (ch === 'x') { await api('/automation', { stop: true }); return 'Automation stopped.'; }
   if (view === 'kelly' || view === 'research') return marketAction(ch);
@@ -603,12 +600,28 @@ async function exit() {
   process.exit(0);
 }
 
+async function stopLive() {
+  if (stoppingLive) return;
+  stoppingLive = true;
+  if (prompt) onPrompt(null, { name: 'escape' });
+  try {
+    const result = await api('/mode', { confirm: 'PAPER' });
+    state = { ...state, mode: result.mode, pendingLive: result.pendingLive, automation: null };
+    notice = 'Live stopped. Check the ledger for any unresolved orders.';
+  } catch (error) { notice = error.message; }
+  finally { stoppingLive = false; poll(); render(); }
+}
+
 output.write('\x1b[?1049h\x1b[?25l\x1b[2J');
 emitKeypressEvents(input);
 input.setRawMode(true);
 input.resume();
 input.on('keypress', (ch, key = {}) => {
   if (quit) return;
+  if (state.token && ((ch === 'l' && !prompt && state.mode === 'live') || (key.ctrl && key.name === 'l'))) {
+    stopLive();
+    return;
+  }
   if (key.ctrl && key.name === 'c') {
     if (prompt) onPrompt(ch, { name: 'escape' });
     else if (!busy) { busy = true; exit(); }

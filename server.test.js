@@ -56,10 +56,21 @@ test('creating a local wallet disarms the env signer and requires unlocking befo
   const origin = 'http://127.0.0.1:' + server.address().port;
   const realFetch = globalThis.fetch;
   const authenticated = [];
+  let bookStarted, releaseBook;
+  const waitingForBook = new Promise(resolve => { bookStarted = resolve; });
+  const bookPause = new Promise(resolve => { releaseBook = resolve; });
+  t.after(() => releaseBook());
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const uri = new URL(url.url ?? url);
     if (uri.origin === origin) return realFetch(url, options);
     if (uri.pathname === '/api/geoblock') return Response.json({ blocked: false });
+    if (uri.pathname === '/markets/slug/stop-test') return Response.json({ slug: 'stop-test', closed: false, acceptingOrders: true,
+      clobTokenIds: '["123","456"]', outcomes: '["Yes","No"]', outcomePrices: '["0.5","0.5"]', feesEnabled: false });
+    if (uri.pathname === '/book') {
+      bookStarted();
+      await bookPause;
+      return Response.json({ min_order_size: '5', tick_size: '0.01', asks: [{ price: '0.5', size: '100' }] });
+    }
     assert.equal(uri.pathname, '/auth/api-key');
     authenticated.push(new Headers(url.headers ?? options?.headers).get('POLY_ADDRESS')?.toLowerCase());
     return Response.json({ apiKey: 'test', secret: 'c2VjcmV0', passphrase: 'test' });
@@ -78,4 +89,18 @@ test('creating a local wallet disarms the env signer and requires unlocking befo
   assert.equal((await post('wallet/unlock', { password })).status, 200);
   assert.equal((await enable()).status, 200);
   assert.deepEqual(authenticated, [privateKeyToAccount(generated).address.toLowerCase(), address.toLowerCase()]);
+  const order = post('trade', { expectedMode: 'live', confirm: 'SEND LIVE ORDER', desk: 'kelly',
+    slug: 'stop-test', outcome: '123', probability: .75, limit: .5 });
+  await waitingForBook;
+  const stopping = post('mode', { confirm: 'PAPER' });
+  try {
+    const deadline = Date.now() + 2000;
+    while ((await state()).mode !== 'paper' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal((await state()).mode, 'paper');
+  } finally { releaseBook(); }
+  assert.equal((await order).status, 409);
+  assert.equal((await stopping).status, 200);
+  assert.deepEqual((await state()).trades, []);
 });
