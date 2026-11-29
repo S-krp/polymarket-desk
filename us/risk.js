@@ -16,6 +16,33 @@ export function kellyEdgeBlock(calc, threshold) {
   return `net edge ${net} ${Number(net) < Number(gate) ? '<' : '≤'} ${gate}`;
 }
 
+export function buyOrderTerms({ book, orderType, price, calculate, matchesStrategy = () => true }) {
+  const asks = [...book.asks].sort((a, b) => a.price - b.price);
+  let limit = price;
+  let availableDepth = Infinity;
+  if (orderType === 'market') {
+    availableDepth = 0;
+    for (const level of asks) {
+      if (!matchesStrategy(level.price)) break;
+      const candidate = calculate(level.price);
+      if (!candidate.eligible || candidate.stake < book.min * candidate.cost) break;
+      availableDepth += level.size;
+      limit = level.price;
+      if (availableDepth >= candidate.stake / candidate.cost) break;
+    }
+  }
+  const calc = calculate(limit);
+  if (!calc.eligible) return { asks, limit, calc };
+  const step = book.step ?? .01;
+  const quantity = units => Number((units * step).toFixed(10));
+  const fee = shares => Math.ceil(shares * calc.fee * 1e5) / 1e5;
+  const cost = shares => shares * limit + fee(shares);
+  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth) / step + 1e-9);
+  while (units > 0 && cost(quantity(units)) > calc.stake) units--;
+  const shares = quantity(units);
+  return { asks, limit, calc, shares, fee: fee(shares), cost: cost(shares) };
+}
+
 export function checkRisk(trades, trade, settings) {
   if (trades.filter(t => t.mode === trade.mode && isPending(t)).length >= 20) throw fail('Twenty open lots and working orders are already reserved.', 409);
   if (trade.orderType !== 'market' && trade.desk === 'kelly' && trades.some(t => t.mode === trade.mode && t.desk === 'kelly'

@@ -23,6 +23,23 @@ export function clip(text, width) {
   return line + '…\x1b[0m';
 }
 
+export function wrap(text, width) {
+  const lines = [];
+  let line = '', used = 0;
+  for (const ch of text) {
+    const size = span(ch);
+    if (line && used + size > width) {
+      lines.push(line);
+      line = '';
+      used = 0;
+    }
+    line += ch;
+    used += size;
+  }
+  lines.push(line);
+  return lines;
+}
+
 export const pad = (text, width) => {
   const clipped = clip(text, width);
   return clipped + ' '.repeat(Math.max(0, width - columns(clipped)));

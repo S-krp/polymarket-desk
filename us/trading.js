@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { fail, isPending, number, risk } from '../desk.js';
 import { bookAgeLabel, bookAgeLimit, freshBook } from './feed.js';
-import { checkRisk, getFill, sizedKelly } from './risk.js';
+import { buyOrderTerms, checkRisk, getFill, sizedKelly } from './risk.js';
 import * as markets from './markets.js';
 import { cryptoSignal, orderBookImbalance } from './strategies.js';
 import { weatherDesk } from './weather.js';
@@ -47,8 +47,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   }
   const b = await venue.book(outcome.id, 0, m);
   assertBook(b, mode);
-  const asks = [...b.asks].sort((a, b) => a.price - b.price);
-  const topAsk = asks[0].price;
+  const topAsk = b.asks.reduce((best, level) => Math.min(best, level.price), Infinity);
   let matchesStrategy = () => true;
   if (strategy) {
     const { rule, reference } = strategy;
@@ -66,33 +65,15 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   const limits = risk(state.trades, mode, state.settings);
   const budget = input.budget == null ? undefined : number(input.budget, 'Maximum spend', 0.01, 1000000);
   const calculate = price => sizedKelly({ settings: state.settings, limits, budget, probability, price, rate: m.rate });
-  let limit = number(orderType === 'limit' ? input.limit : topAsk, 'Price', 0.001, 0.999);
-  let availableDepth = Infinity;
-  if (orderType === 'market') {
-    availableDepth = 0;
-    for (const level of asks) {
-      if (!matchesStrategy(level.price)) break;
-      const candidate = calculate(level.price);
-      if (!candidate.eligible || candidate.stake < b.min * candidate.cost) break;
-      availableDepth += level.size;
-      limit = level.price;
-      if (availableDepth >= candidate.stake / candidate.cost) break;
-    }
-  }
+  const price = number(orderType === 'limit' ? input.limit : topAsk, 'Price', 0.001, 0.999);
+  const { asks, limit, calc, shares, cost } = buyOrderTerms({ book: b, orderType, price, calculate, matchesStrategy });
   if (!(b.tick > 0) || Math.abs(limit / b.tick - Math.round(limit / b.tick)) > 1e-7 || !Number.isFinite(b.min)) {
     throw fail(`Price must follow the market tick (${b.tick}).`);
   }
-  const calc = calculate(limit);
   if (!calc.eligible) throw fail('The fee-adjusted edge must strictly exceed your threshold.');
-  const maxCost = shares => shares * limit + Math.ceil(shares * calc.fee * 1e5) / 1e5;
-  const step = b.step ?? .01;
-  let units = Math.floor(Math.min(calc.stake / calc.cost, availableDepth) / step + 1e-9);
-  const quantity = units => Number((units * step).toFixed(10));
-  while (units > 0 && maxCost(quantity(units)) > calc.stake) units--;
-  const shares = quantity(units);
   if (shares < Math.max(b.min, .01)) throw fail(limits.halted ? 'Daily loss limit reached. Trading halted.' : `The permitted stake is below the market minimum of ${b.min} shares.`, 409);
   const trade = { id: randomUUID(), desk, mode, slug, condition: m.condition, question: m.question, outcome: outcome.id, side: outcome.name, created: Date.now(),
-    end: m.end, rate: m.rate, limit, probability, shares, cost: maxCost(shares), status: mode === 'paper' ? 'open' : 'submitting',
+    end: m.end, rate: m.rate, limit, probability, shares, cost, status: mode === 'paper' ? 'open' : 'submitting',
     automated: !!input.automated, orderType,
     takeProfit: input.takeProfit == null ? null : number(input.takeProfit, 'Take profit (%)', .01, 10000),
     stopLoss: input.stopLoss == null ? null : number(input.stopLoss, 'Stop loss (%)', .01, 100) };

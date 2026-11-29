@@ -9,12 +9,12 @@ import { risk } from '../desk.js';
 import { bookAgeLabel, freshBook } from './feed.js';
 import { usLiveClient, usOrder, usSigner } from './live.js';
 import { assertGatewayReady, book as usBook, cryptoDesk, displayBook, isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
-import { getFill, kellyEdgeBlock, researchStats, settingsDefault, sizedKelly } from './risk.js';
+import { buyOrderTerms, getFill, kellyEdgeBlock, researchStats, settingsDefault, sizedKelly } from './risk.js';
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { columns, fitTerminalFrame, meter, paint, panel, priceTick, trace } from './terminal-view.js';
+import { clip, columns, fitTerminalFrame, meter, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
 import { assertBook, closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
 
@@ -145,14 +145,20 @@ test('terminal order review requires the ticket to fit before optional chart row
   assert.equal(fitTerminalFrame(header, ticket, footer, 4, { ...layout, width: 5 }).ticketVisible, false);
 });
 
-test('terminal order review blocks if the market or side would be clipped', () => {
+test('terminal order review accepts an ellipsized question but not a clipped side', () => {
   const market = 'Mock crypto window', side = paint('SIDE', 'soft') + ' Up';
   const ticket = ['limit', 'stake + fee'];
   const check = (market, side) => fitTerminalFrame([], [market, side + '  REST · 22s old @ 12:00:00', ...ticket], [], 8,
-    { end: 4, width: 28, required: [market, side, ...ticket] }).ticketVisible;
+    { end: 4, width: 28, required: [side, ...ticket] }).ticketVisible;
   assert.equal(check(market, side), true);
-  assert.equal(check(market + ' with a long market name', side), false);
+  const longQuestion = market + ' with a long market name'.repeat(8) + ' 確認?';
+  assert.ok(columns(longQuestion) > 148);
+  assert.match(clip(longQuestion, 148), /…/);
+  assert.equal(check(longQuestion, side), true);
   assert.equal(check(market, side + ' with a long outcome name'), false);
+  const confirmation = wrap('Market: ' + longQuestion, 29);
+  assert.ok(confirmation.every(line => columns(line) <= 29));
+  assert.equal(confirmation.join(''), 'Market: ' + longQuestion);
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {
@@ -160,6 +166,12 @@ test('paper market fills walk the low ask first, obey limits, and book sell-side
   const trade = await submitTrade({ input, state: ledger, save, armed, mode: 'paper', venue });
   assert.equal(trade.shares, 10);
   assert.equal(trade.limit, .36);
+  const estimate = buyOrderTerms({ book: book(), orderType: 'market', price: .33,
+    calculate: price => sizedKelly({ settings: ledger.settings, limits: { available: 1000 },
+      budget: input.budget, probability: input.probability, price, rate: .0695 }) });
+  assert.equal(estimate.limit, trade.limit);
+  assert.equal(estimate.shares, trade.shares);
+  assert.ok(estimate.fee >= trade.fees && estimate.cost >= trade.cost);
   assert.ok(Math.abs(trade.fillPrice - (2 * .33 + 8 * .36) / 10) < 1e-10);
   assert.ok(Math.abs(trade.fees - .0695 * (2 * .33 * .67 + 8 * .36 * .64)) < 1e-10);
   await closeTrade({ trade, trades: ledger.trades, save, armed, venue });

@@ -3,11 +3,11 @@ import { createInterface } from 'node:readline/promises';
 import { once } from 'node:events';
 import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
-import { kellyEdgeBlock, sizedKelly } from './risk.js';
+import { buyOrderTerms, kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { clean, clip, columns, fitTerminalFrame, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
+import { clean, clip, columns, fitTerminalFrame, meter, metric, pad, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
 if (!input.isTTY || !output.isTTY) {
@@ -165,10 +165,10 @@ function render() {
     paint(compact ? '  1–6 desks · s search · e edit · p place' : '  1–6 desks · s search / asset · m market · o side · e edit · p place · n note · a strategy', 'cyan'),
     paint(compact ? '  c cash out · x kill · q quit' : '  c cash out · d cancel · l mode · x kill switch · q quit', 'soft')];
   let ticketLayout;
-  const appendTicket = (lines, bordered, identity) => {
+  const appendTicket = (lines, bordered, sideLabel) => {
     if (bordered) box('FEE-ADJUSTED TICKET', lines);
     else rows.push(...lines);
-    ticketLayout = { end: rows.length, required: [...identity, ...lines], width: width - (bordered ? 4 : 0) };
+    ticketLayout = { end: rows.length, required: [sideLabel, ...lines], width: width - (bordered ? 4 : 0) };
   };
   const draw = () => {
     const { lines, ticketVisible } = fitTerminalFrame(header, rows, footer, height, ticketLayout);
@@ -207,7 +207,7 @@ function render() {
       } else if (bookStatus) rows.push(paint(bookStatus, 'amber'));
       appendTicket([metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), cap,
         ...(noSuggestion ? (columns(noSuggestion) <= width ? [noSuggestion] : ['No suggestion', edgeBlock])
-          .map(line => paint(line, 'amber')) : [])], false, [clean(marketLabel), sideLabel]);
+          .map(line => paint(line, 'amber')) : [])], false, sideLabel);
       if (tab === 2) rows.push(metric(asset + ' LEFT', clockLeft, 'amber') + '  ' + meter(timeLeft / 300, 6, 'violet')
         + '  ' + metric('NEXT', clock(crypto?.nextStart), 'cyan'),
       flash('INDEX', cash(spot), ticks.spot, 'cyan') + '  ' + paint('@ ' + clock(spot == null ? null : crypto?.spotTime), 'soft'),
@@ -230,7 +230,7 @@ function render() {
       metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
     cap, ...(noSuggestion ? [paint(noSuggestion, 'amber')] : []),
     ...(!compact ? [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet')] : [])],
-    true, [clean(marketLabel), sideLabel]);
+    true, sideLabel);
     if (tab === 2 && !short) rows.push(metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '
       + clean(state?.automation?.message ?? 'No active rule'));
     const two = width >= 105 && !short;
@@ -354,12 +354,24 @@ async function command(key) {
       const { m, outcome, calc, ref, probability, book } = ticket();
       if (!m?.accepting || !outcome || !book?.asks.length || !book?.bids.length || !calc.eligible || !(calc.stake > 0))
         throw new Error(feedMessage(focus().issue) ?? 'Ticket has no eligible executable order.');
-      if (!fresh(book, Date.now(), state.mode)) throw new Error('Live requires an order book at most 15s old. Wait for a fresh quote.');
-      const confirm = state.mode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
+      const expectedMode = state.mode;
+      if (!fresh(book, Date.now(), expectedMode)) throw new Error('Live requires an order book at most 15s old. Wait for a fresh quote.');
+      const { orderType } = entry;
+      const terms = buyOrderTerms({ book, orderType, price: ref, calculate: price => sizedKelly({
+        settings: state.settings, limits: state.limits, probability, price, rate: m.rate, budget: calc.stake,
+      }) });
+      if (!(terms.shares >= Math.max(book.min, .01))) throw new Error('The ticket cannot cover the market minimum.');
+      const review = [`Market: ${clean(m.question)}`, `Side: ${clean(outcome.name)}`,
+        `${orderType === 'limit' ? 'Limit price' : 'Market price estimate'}: ${quote(terms.limit)}`,
+        `Estimated contracts: ${terms.shares}`, `Estimated stake (incl. fee): ${cash(terms.cost, 8)}`,
+        `Estimated taker fee: ${cash(terms.fee, 8)}`, `Spend cap: ${cash(calc.stake)}`,
+        'The desk rechecks a fresh book before sending. Estimates can change.'];
+      output.write(review.flatMap(line => wrap(line, Math.max(2, (output.columns || 108) - 1))).join('\n') + '\n\n');
+      const confirm = expectedMode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
       if (await ask(rl, 'Type ' + confirm) !== confirm) return;
       if (reviewedTicket !== viewport()) throw new Error('Resize to see ticket and review before submitting.');
       const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, slug: m.slug, outcome: outcome.id,
-        desk: ['kelly', '', 'crypto', 'weather'][tab], expectedMode: state.mode, event: weatherSlug, confirm });
+        desk: ['kelly', '', 'crypto', 'weather'][tab], expectedMode, event: weatherSlug, confirm });
       notice = 'Order ' + row.status + (row.fillPrice != null ? ' · ' + quote(row.fillPrice) + ' · fee ' + cash(row.fees, 8) : '');
     } else if (key === 'n' && tab === 1) {
       const { m, outcome } = focus();
