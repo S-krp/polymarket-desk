@@ -165,10 +165,10 @@ function render() {
     paint(compact ? '  1–6 desks · s search · e edit · p place' : '  1–6 desks · s search / asset · m market · o side · e edit · p place · n note · a strategy', 'cyan'),
     paint(compact ? '  c cash out · x kill · q quit' : '  c cash out · d cancel · l mode · x kill switch · q quit', 'soft')];
   let ticketLayout;
-  const appendTicket = (lines, bordered) => {
+  const appendTicket = (lines, bordered, identity) => {
     if (bordered) box('FEE-ADJUSTED TICKET', lines);
     else rows.push(...lines);
-    ticketLayout = { end: rows.length, fitsWidth: lines.every(line => columns(line) <= width - (bordered ? 4 : 0)) };
+    ticketLayout = { end: rows.length, required: [...identity, ...lines], width: width - (bordered ? 4 : 0) };
   };
   const draw = () => {
     const { lines, ticketVisible } = fitTerminalFrame(header, rows, footer, height, ticketLayout);
@@ -180,6 +180,7 @@ function render() {
     const bid = book?.bids[0]?.price, ask = book?.asks[0]?.price;
     const { snapshot, issue } = focus();
     const marketLabel = m?.question ?? (tab === 2 ? crypto?.unavailable ?? 'Checking for the current exchange window…' : 'Discovering Polymarket US markets…');
+    const sideLabel = metric('SIDE', clean(outcome?.name ?? '—'));
     const spot = now - crypto?.spotTime <= 20000 ? crypto?.spot : null;
     const position = outcome?.id;
     ticks.bid = priceTick(ticks.bid, bid, 'bid:' + position, now);
@@ -196,13 +197,13 @@ function render() {
       ? feedMessage(issue, now) ?? (snapshot ? 'Book stale, closed, or one side empty.' : 'No fresh quote. Execution blocked.') : null;
     const bookTime = book ? book.source + ' · ' + bookAgeLabel(book, now) + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA';
     if (height < 22) {
-      rows.push(paint(clean(marketLabel), 'cyan'), paint(bookTime, 'soft') + '  ' + metric('SIDE', outcome?.name ?? '—'), bbo);
+      rows.push(paint(clean(marketLabel), 'cyan'), sideLabel + '  ' + paint(bookTime, 'soft'), bbo);
       if (bookStatus?.includes(', retrying') && columns(bookStatus) > width) {
         const [reason, retry] = bookStatus.split(', ');
         rows.push(paint(reason + ',', 'amber'), paint(retry, 'amber'));
       } else if (bookStatus) rows.push(paint(bookStatus, 'amber'));
       appendTicket([metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('CAP', cash(calc.stake), 'violet')
-        + '  ' + metric('FEE/SH', quote(calc.fee), 'amber')], false);
+        + '  ' + metric('FEE/SH', quote(calc.fee), 'amber')], false, [clean(marketLabel), sideLabel]);
       if (tab === 2) rows.push(metric(asset + ' LEFT', clockLeft, 'amber') + '  ' + meter(timeLeft / 300, 6, 'violet')
         + '  ' + metric('NEXT', clock(crypto?.nextStart), 'cyan'),
       flash('INDEX', cash(spot), ticks.spot, 'cyan') + '  ' + paint('@ ' + clock(spot == null ? null : crypto?.spotTime), 'soft'),
@@ -210,7 +211,7 @@ function render() {
       draw();
       return;
     }
-    const marketLines = [paint(clean(marketLabel), 'ink'), [metric('SIDE', outcome?.name ?? '—'),
+    const marketLines = [paint(clean(marketLabel), 'ink'), [sideLabel,
       metric('NOTIONAL', cash(book?.volume ?? m?.volume), 'cyan'), metric('TAKER', pct(m?.rate), 'amber')].join(rowGap)];
     if (tab === 2) {
       marketLines.push([metric(asset + ' LEFT', clockLeft, timeLeft < 20 ? 'rose' : 'amber'),
@@ -224,7 +225,8 @@ function render() {
     appendTicket([[metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('P', pct(probability)),
       metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
     [metric('CAP', cash(calc.stake)), metric('FEE/SH', quote(calc.fee), 'amber')].join('  '),
-    ...(!compact ? [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet')] : [])], true);
+    ...(!compact ? [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet')] : [])],
+    true, [clean(marketLabel), sideLabel]);
     if (tab === 2 && !short) rows.push(metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '
       + clean(state?.automation?.message ?? 'No active rule'));
     const two = width >= 105 && !short;

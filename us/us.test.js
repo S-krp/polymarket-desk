@@ -138,10 +138,21 @@ test('a delayed terminal state read cannot overwrite a newer post-command state'
 
 test('terminal order review requires the ticket to fit before optional chart rows', () => {
   const header = ['header'], footer = ['footer'], ticket = ['limit', 'stake + fee'], chart = ['chart', 'plot'];
-  const full = fitTerminalFrame(header, [...ticket, ...chart], footer, 4, { end: 2, fitsWidth: true });
+  const layout = { end: 2, width: 30, required: ticket };
+  const full = fitTerminalFrame(header, [...ticket, ...chart], footer, 4, layout);
   assert.deepEqual(full, { lines: ['header', ...ticket, 'footer'], ticketVisible: true });
-  assert.equal(fitTerminalFrame(header, [...ticket, ...chart], footer, 3, { end: 2, fitsWidth: true }).ticketVisible, false);
-  assert.equal(fitTerminalFrame(header, ticket, footer, 4, { end: 2, fitsWidth: false }).ticketVisible, false);
+  assert.equal(fitTerminalFrame(header, [...ticket, ...chart], footer, 3, layout).ticketVisible, false);
+  assert.equal(fitTerminalFrame(header, ticket, footer, 4, { ...layout, width: 5 }).ticketVisible, false);
+});
+
+test('terminal order review blocks if the market or side would be clipped', () => {
+  const market = 'Mock crypto window', side = paint('SIDE', 'soft') + ' Up';
+  const ticket = ['limit', 'stake + fee'];
+  const check = (market, side) => fitTerminalFrame([], [market, side + '  REST · 22s old @ 12:00:00', ...ticket], [], 8,
+    { end: 4, width: 28, required: [market, side, ...ticket] }).ticketVisible;
+  assert.equal(check(market, side), true);
+  assert.equal(check(market + ' with a long market name', side), false);
+  assert.equal(check(market, side + ' with a long outcome name'), false);
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {

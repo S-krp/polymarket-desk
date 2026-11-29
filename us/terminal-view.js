@@ -61,6 +61,6 @@ export function fitTerminalFrame(header, rows, footer, height, ticket) {
   const room = Math.max(0, height - header.length - footer.length);
   return {
     lines: [...header, ...rows.slice(0, room), ...footer].slice(0, height),
-    ticketVisible: !!ticket && ticket.end <= room && ticket.fitsWidth,
+    ticketVisible: !!ticket && ticket.end <= room && ticket.required.every(line => columns(line) <= ticket.width),
   };
 }
