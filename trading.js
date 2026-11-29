@@ -8,7 +8,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   const { desk, slug } = input;
   if (!['kelly', 'crypto', 'weather'].includes(desk)) throw fail('This desk does not take orders.');
   const m = await bySlug(slug);
-  if (!m.accepting || (m.end && Date.parse(m.end) <= Date.now())) throw fail('This market is not accepting orders.');
+  if (!m.accepting || (desk === 'crypto' && Date.parse(m.end) <= Date.now())) throw fail('This market is not accepting orders.');
   if (desk === 'crypto' && !assets.some(a => slug === `${a.toLowerCase()}-updown-5m-${windowStart()}`)) {
     throw fail('This is not the current 5-minute window.');
   }
@@ -64,7 +64,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   if (state.trades.some(t => t.mode === 'live' && isPending(t) && t.wallet !== walletAddress)) {
     throw fail('Another wallet has unreconciled orders on this ledger.', 409);
   }
-  if ((m.end && Date.parse(m.end) <= Date.now()) || (desk === 'crypto' && Date.now() >= Date.parse(m.end) - 3000)) {
+  if (desk === 'crypto' && Date.now() >= Date.parse(m.end) - 3000) {
     throw fail('The market window is closing; the order was not sent.', 409);
   }
   trade.wallet = walletAddress;
@@ -119,7 +119,7 @@ export async function refreshTrade(trade, service) {
   const now = Date.now();
   const hasEnded = trade.end && Date.parse(trade.end) <= now;
   if (trade.status === 'open' && trade.mode === 'paper') {
-    if (hasEnded) { trade.status = 'expired'; return; }
+    if (trade.desk === 'crypto' && hasEnded) { trade.status = 'expired'; return; }
     const market = await bySlug(trade.slug, 4000);
     if (market.closed) { trade.status = 'expired'; return; }
     if (!market.accepting) return;
