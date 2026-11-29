@@ -13,7 +13,7 @@ import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { columns, meter, paint, panel, priceTick, trace } from './terminal-view.js';
+import { columns, fitTerminalFrame, meter, paint, panel, priceTick, trace } from './terminal-view.js';
 import { closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
 
@@ -133,6 +133,14 @@ test('a delayed terminal state read cannot overwrite a newer post-command state'
   resolveOld({ mode: 'live', killed: false });
   await old;
   assert.deepEqual(current, { mode: 'paper', killed: true });
+});
+
+test('terminal order review requires the ticket to fit before optional chart rows', () => {
+  const header = ['header'], footer = ['footer'], ticket = ['limit', 'stake + fee'], chart = ['chart', 'plot'];
+  const full = fitTerminalFrame(header, [...ticket, ...chart], footer, 4, { end: 2, fitsWidth: true });
+  assert.deepEqual(full, { lines: ['header', ...ticket, 'footer'], ticketVisible: true });
+  assert.equal(fitTerminalFrame(header, [...ticket, ...chart], footer, 3, { end: 2, fitsWidth: true }).ticketVisible, false);
+  assert.equal(fitTerminalFrame(header, ticket, footer, 4, { end: 2, fitsWidth: false }).ticketVisible, false);
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {

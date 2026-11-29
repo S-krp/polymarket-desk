@@ -56,3 +56,11 @@ export function priceTick(previous, price, key, now) {
   if (price === previous.price) return previous;
   return { key, price, change: Number.isFinite(previous.price) ? Math.sign(price - previous.price) : 0, until: now + 1400 };
 }
+
+export function fitTerminalFrame(header, rows, footer, height, ticket) {
+  const room = Math.max(0, height - header.length - footer.length);
+  return {
+    lines: [...header, ...rows.slice(0, room), ...footer].slice(0, height),
+    ticketVisible: !!ticket && ticket.end <= room && ticket.fitsWidth,
+  };
+}

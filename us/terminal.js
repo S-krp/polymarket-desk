@@ -7,7 +7,7 @@ import { sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookPollMs, feedMessage } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { clean, clip, columns, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
+import { clean, clip, columns, fitTerminalFrame, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
 if (!input.isTTY || !output.isTTY) {
@@ -29,6 +29,8 @@ let tab = 0, asset = 'BTC', state, markets, selected, side, weatherList, weather
 let notice = '', query = '', polling = false, editing = false, stopping = false, stream, streamSlug, books = {}, prints = [], pollIssue;
 let entry = { probability: .65, limit: null, orderType: 'limit', budget: null, bankroll: null, takeProfit: null, stopLoss: null };
 let ticks = {};
+let reviewedTicket;
+const viewport = () => `${tab}:${output.columns}:${output.rows}`;
 async function api(path, body) {
   const response = await fetch(base + '/api' + path, body == null ? undefined : { method: 'POST',
     headers: { origin: base, 'Content-Type': 'application/json', 'x-desk-token': state.token }, body: JSON.stringify(body) });
@@ -132,6 +134,7 @@ function ticket() {
 }
 function render() {
   if (editing || stopping) return;
+  reviewedTicket = null;
   const now = Date.now();
   const width = Math.max(1, Math.min(148, (output.columns || 108) - 1)), height = Math.max(1, (output.rows || 38) - 1);
   const compact = width < 78;
@@ -151,17 +154,24 @@ function render() {
       ...(!compact ? [metric('RESERVED', cash(state?.limits.reserved), 'cyan'), metric('GROSS LOSS', cash(state?.limits.losses), 'amber')] : []),
       circuit].join(rowGap)];
   if (width < 24) {
-    output.write('\x1b[H\x1b[2J' + [...header, paint('1–6 desks · q quit', 'cyan')].slice(0, height).map(line => clip(line, width)).join('\r\n'));
+    output.write('\x1b[H\x1b[2J' + [...header, notice ? paint(notice, 'amber') : '', paint('1–6 desks · q quit', 'cyan')]
+      .slice(0, height).map(line => clip(line, width)).join('\r\n'));
     return;
   }
   const message = tab >= 4 ? feedMessage(pollIssue, now) ?? notice : notice;
   const footer = [...(message ? [paint('  ' + clean(message), 'amber')] : []),
     paint(compact ? '  1–6 desks · s search · e edit · p place' : '  1–6 desks · s search / asset · m market · o side · e edit · p place · n note · a strategy', 'cyan'),
     paint(compact ? '  c cash out · x kill · q quit' : '  c cash out · d cancel · l mode · x kill switch · q quit', 'soft')];
+  let ticketLayout;
+  const appendTicket = (lines, bordered) => {
+    if (bordered) box('FEE-ADJUSTED TICKET', lines);
+    else rows.push(...lines);
+    ticketLayout = { end: rows.length, fitsWidth: lines.every(line => columns(line) <= width - (bordered ? 4 : 0)) };
+  };
   const draw = () => {
-    const visible = height < header.length + footer.length ? [...header, ...footer].slice(0, height)
-      : [...header, ...rows.slice(0, height - header.length - footer.length), ...footer];
-    output.write('\x1b[H' + visible.map(line => '\x1b[2K' + clip(line, width)).join('\r\n') + '\x1b[J');
+    const { lines, ticketVisible } = fitTerminalFrame(header, rows, footer, height, ticketLayout);
+    output.write('\x1b[H' + lines.map(line => '\x1b[2K' + clip(line, width)).join('\r\n') + '\x1b[J');
+    if (ticketVisible) reviewedTicket = viewport();
   };
   if (tab < 4) {
     const { m, outcome, book, probability, calc, ref } = ticket();
@@ -189,11 +199,12 @@ function render() {
         const [reason, retry] = bookStatus.split(', ');
         rows.push(paint(reason + ',', 'amber'), paint(retry, 'amber'));
       } else if (bookStatus) rows.push(paint(bookStatus, 'amber'));
+      appendTicket([metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('CAP', cash(calc.stake), 'violet')
+        + '  ' + metric('FEE/SH', quote(calc.fee), 'amber')], false);
       if (tab === 2) rows.push(metric(asset + ' LEFT', clockLeft, 'amber') + '  ' + meter(timeLeft / 300, 6, 'violet')
         + '  ' + metric('NEXT', clock(crypto?.nextStart), 'cyan'),
       flash('INDEX', cash(spot), ticks.spot, 'cyan') + '  ' + paint('@ ' + clock(spot == null ? null : crypto?.spotTime), 'soft'),
       metric('TO BEAT', cash(m ? crypto?.target : null), 'amber'));
-      rows.push(metric('NET', pct(calc.net)) + '  ' + metric('CAP', cash(calc.stake), 'violet'));
       draw();
       return;
     }
@@ -208,6 +219,12 @@ function render() {
     }
     if (tab === 3) marketLines.push(metric('NWS', weather?.station ?? '—') + rowGap + metric('GFS MEMBERS', weather?.members ?? 0, 'violet'));
     box(tabs[tab] + ' / MARKET', marketLines);
+    appendTicket([[metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('P', pct(probability)),
+      metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
+    [metric('CAP', cash(calc.stake)), metric('FEE/SH', quote(calc.fee), 'amber')].join('  '),
+    ...(!compact ? [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet')] : [])], true);
+    if (tab === 2 && !short) rows.push(metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '
+      + clean(state?.automation?.message ?? 'No active rule'));
     const two = width >= 105 && !short;
     const depthWidth = two ? Math.floor((width - 2) / 2) : width;
     const sideWidth = width - depthWidth - 2;
@@ -244,12 +261,6 @@ function render() {
       box(bookTitle, depthRows);
       if (!short && tab !== 3) box(chartTitle, chartRows(width));
     }
-    box('FEE-ADJUSTED TICKET', [[metric(entry.orderType.toUpperCase(), quote(ref), 'cyan'), metric('P', pct(probability)),
-      metric('RAW', pct(calc.raw), 'soft'), metric('NET', pct(calc.net), calc.eligible ? 'mint' : 'amber')].join('  '),
-    [metric('KELLY', pct(calc.fraction) + ' × ' + pct(state?.settings.kellyFraction), 'violet'), metric('CAP', cash(calc.stake)),
-      metric('FEE/SH', quote(calc.fee), 'amber')].join('  '),
-    ...(tab === 2 && !short ? [metric('STRATEGY', state?.automation?.strategy ?? 'DISARMED', 'cyan') + ' · '
-      + clean(state?.automation?.message ?? 'No active rule')] : [])]);
     if (tab === 1) box('NOTES / RECENT PRINTS', [
       `BRIER ${state?.calibration.brier?.toFixed(4) ?? '—'} · N=${state?.calibration.count ?? 0}`,
       ...(notes ?? []).slice(0, 3).map(n => `${clock(n.time)}  ${clean(n.text)}`),
@@ -281,6 +292,11 @@ async function pick(rl, values, format) {
   return values[index];
 }
 async function command(key) {
+  if (key === 'p' && [0, 2, 3].includes(tab) && reviewedTicket !== viewport()) {
+    notice = 'Resize to see ticket';
+    render();
+    return;
+  }
   editing = true;
   input.setRawMode(false);
   output.write('\x1b[?25h\x1b[H\x1b[2J');
@@ -331,6 +347,7 @@ async function command(key) {
         throw new Error(feedMessage(focus().issue) ?? 'Ticket has no eligible executable order.');
       const confirm = state.mode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
       if (await ask(rl, 'Type ' + confirm) !== confirm) return;
+      if (reviewedTicket !== viewport()) throw new Error('Resize to see ticket and review before submitting.');
       const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, slug: m.slug, outcome: outcome.id,
         desk: ['kelly', '', 'crypto', 'weather'][tab], expectedMode: state.mode, event: weatherSlug, confirm });
       notice = 'Order ' + row.status + (row.fillPrice != null ? ' · ' + quote(row.fillPrice) + ' · fee ' + cash(row.fees, 8) : '');
