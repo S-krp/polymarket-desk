@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { assets, checkRisk, fail, feePerShare, getFill, isPending, number, risk, sizedKelly, windowStart, winner } from './desk.js';
 import { assertRegion } from './live.js';
-import { book, bySlug } from './markets.js';
+import { book, bySlug, settlementMarket } from './markets.js';
 import { weatherDesk } from './weather.js';
 
 export async function submitTrade({ state, save, service, walletAddress, input, mode, armed }) {
@@ -36,7 +36,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   while (maxCost(hundredths / 100) > calc.stake) hundredths--;
   const shares = hundredths / 100;
   if (shares < Math.max(b.min, .01)) throw fail(limits.halted ? 'Daily loss limit reached. Trading halted.' : `The permitted stake is below the market minimum of ${b.min} shares.`, 409);
-  const trade = { id: randomUUID(), desk, mode, slug, question: m.question, outcome: outcome.id, side: outcome.name, created: Date.now(),
+  const trade = { id: randomUUID(), desk, mode, slug, condition: m.condition, question: m.question, outcome: outcome.id, side: outcome.name, created: Date.now(),
     end: m.end, rate: m.rate, limit, probability, shares, cost: maxCost(shares), status: mode === 'paper' ? 'open' : 'submitting', automated: !!input.automated };
   checkRisk(state.trades, trade, state.settings);
   const fill = getFill(b.asks, shares, limit, m.rate);
@@ -111,16 +111,21 @@ export async function refreshTrade(trade, service) {
     }
   }
   if (!['open', 'filled'].includes(trade.status)) return;
-  const market = await bySlug(trade.slug, 4000);
+  const now = Date.now();
+  const hasEnded = trade.end && Date.parse(trade.end) <= now;
   if (trade.status === 'open' && trade.mode === 'paper') {
-    if (market.closed || (trade.end && Date.parse(trade.end) <= Date.now())) { trade.status = 'expired'; return; }
+    if (hasEnded) { trade.status = 'expired'; return; }
+    const market = await bySlug(trade.slug, 4000);
+    if (market.closed) { trade.status = 'expired'; return; }
     if (!market.accepting) return;
     const { asks } = await book(trade.outcome, 2000);
     const fill = getFill(asks, trade.shares, trade.limit, trade.rate);
     if (fill && fill.cost <= trade.cost) Object.assign(trade, fill, { status: 'filled' });
   }
-  const result = winner(market);
-  if (result && trade.status === 'filled') {
+  if (trade.status !== 'filled') return;
+  const market = hasEnded || !trade.end ? await settlementMarket(trade.slug, trade.condition, now) : await bySlug(trade.slug, 10000);
+  const result = market && winner(market);
+  if (result && market.outcomes.some(o => o.id === trade.outcome)) {
     const payout = result === trade.outcome ? trade.shares : 0;
     Object.assign(trade, { status: 'settled', payout, pnl: payout - trade.cost, settledAt: Date.now() });
   }

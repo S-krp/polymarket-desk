@@ -3,11 +3,12 @@ import { assets, fail, feeRate, windowStart, winner } from './desk.js';
 export const gamma = 'https://gamma-api.polymarket.com';
 const clob = 'https://clob.polymarket.com';
 const cache = new Map();
+const settlementPolls = new Map();
 
-export async function json(url, ttl = 0) {
+export async function json(url, ttl = 0, headers) {
   const old = cache.get(url);
   if (ttl && old?.until > Date.now()) return old.value;
-  const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
   if (!response.ok) throw fail(`Public feed unavailable (${new URL(url).hostname}, ${response.status}).`, response.status === 404 ? 404 : 502);
   const value = await response.json();
   if (ttl) {
@@ -42,6 +43,37 @@ export const validSlug = slug => typeof slug === 'string' && /^[a-z0-9-]{1,220}$
 export async function bySlug(slug, ttl = 0) {
   if (!validSlug(slug)) throw fail('Enter a valid Polymarket market slug.');
   return market(await json(`${gamma}/markets/slug/${slug}`, ttl));
+}
+
+function freshSettlement(url, now) {
+  return json(`${url}?settlement=${now}`, 0, { 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' });
+}
+
+async function fetchSettlement(slug, condition, now) {
+  const gammaMarket = await freshSettlement(`${gamma}/markets/slug/${slug}`, now).then(market).catch(() => null);
+  if (gammaMarket && winner(gammaMarket)) return gammaMarket;
+  condition = condition ?? gammaMarket?.condition;
+  if (!/^0x[\da-f]{64}$/i.test(condition ?? '')) return null;
+  const venue = await freshSettlement(`${clob}/markets/${condition}`, now).catch(() => null);
+  if (venue?.closed !== true || venue.condition_id?.toLowerCase() !== condition.toLowerCase() || !Array.isArray(venue.tokens)) return null;
+  const outcomes = venue.tokens.map(token => ({ id: token.token_id, price: token.price, winner: token.winner }));
+  if (outcomes.length < 2 || outcomes.some(o => !/^\d+$/.test(o.id ?? '')) ||
+    new Set(outcomes.map(o => o.id)).size !== outcomes.length ||
+    (gammaMarket?.outcomes.length && (gammaMarket.outcomes.length !== outcomes.length ||
+      gammaMarket.outcomes.some(o => !outcomes.some(t => t.id === o.id)))) ||
+    outcomes.filter(o => o.winner === true).length !== 1 ||
+    outcomes.some(o => o.price !== (o.winner === true ? 1 : 0) || typeof o.winner !== 'boolean')) return null;
+  return { closed: true, resolution: 'resolved', outcomes };
+}
+
+export function settlementMarket(slug, condition, now = Date.now()) {
+  if (!validSlug(slug)) throw fail('Enter a valid Polymarket market slug.');
+  const prior = settlementPolls.get(slug);
+  if (prior?.until > now) return prior.result;
+  if (settlementPolls.size >= 3000) settlementPolls.clear();
+  const result = fetchSettlement(slug, condition, now);
+  settlementPolls.set(slug, { until: now + 10000, result });
+  return result;
 }
 
 export async function search(query) {
