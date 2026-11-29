@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { fail, isPending, number, risk } from '../desk.js';
+import { bookAgeLabel, bookAgeLimit, freshBook } from './feed.js';
 import { checkRisk, getFill, sizedKelly } from './risk.js';
 import * as markets from './markets.js';
 import { cryptoSignal, orderBookImbalance } from './strategies.js';
 import { weatherDesk } from './weather.js';
 
-export function assertBook(b) {
+export function assertBook(b, mode) {
   if (!b?.tradable || !b.bids.length || !b.asks.length) throw fail('The order book is closed or one side is empty.', 409);
-  if (!Number.isFinite(b.timestamp) || Math.abs(Date.now() - b.timestamp) > 15000) throw fail('The order-book snapshot is stale.', 409);
+  if (!freshBook(b, Date.now(), mode))
+    throw fail(`The order-book snapshot is stale (${bookAgeLabel(b)}; ${bookAgeLimit(b, mode) / 1000}s maximum${mode === 'live' ? ' for live trading' : ''}). No order sent.`, 409);
 }
 
 export async function submitTrade({ state, save, service, walletAddress, input, mode, armed, venue = markets, forecast = weatherDesk, strategy }) {
@@ -15,6 +17,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
   if (!['kelly', 'crypto', 'weather'].includes(desk)) throw fail('This desk does not take orders.');
   const orderType = input.orderType ?? (desk === 'kelly' ? 'limit' : 'market');
   if (!['market', 'limit'].includes(orderType)) throw fail('Choose a market or limit order.');
+  venue.assertGatewayReady?.();
   const m = await venue.bySlug(slug);
   if (!m.accepting) throw fail('This market is not accepting orders.');
   if (desk === 'crypto' && !venue.isCurrentCrypto(m)) throw fail('This is not the current 5-minute window.');
@@ -43,7 +46,7 @@ export async function submitTrade({ state, save, service, walletAddress, input, 
     await verifyLots(state.trades, { slug, outcome: outcome.id }, service);
   }
   const b = await venue.book(outcome.id, 0, m);
-  assertBook(b);
+  assertBook(b, mode);
   const asks = [...b.asks].sort((a, b) => a.price - b.price);
   const topAsk = asks[0].price;
   let matchesStrategy = () => true;
@@ -177,7 +180,7 @@ export async function refreshTrade(trade, service, venue = markets) {
     if (market.closed) { trade.status = 'expired'; return; }
     if (!market.accepting || (trade.desk === 'crypto' && !venue.isCurrentCrypto(market))) return;
     const b = await venue.book(trade.outcome, 0, market);
-    assertBook(b);
+    assertBook(b, trade.mode);
     const fill = getFill(b.asks, trade.shares, trade.limit, trade.rate);
     if (fill && fill.cost <= trade.cost) Object.assign(trade, fill, { status: 'filled', filledAt: Date.now() });
   }
@@ -225,6 +228,7 @@ async function refreshExit(trade, service) {
 
 export async function closeTrade({ trade, trades, save, service, armed, venue = markets, automatic = false }) {
   if (trade.status !== 'filled' || trade.exit) throw fail('No available position with this ID.', 404);
+  venue.assertGatewayReady?.();
   const market = await venue.bySlug(trade.slug);
   if (!market.accepting || market.rate == null) throw fail('This market is not accepting cash-outs.', 409);
   if (trade.mode === 'live') {
@@ -234,7 +238,7 @@ export async function closeTrade({ trade, trades, save, service, armed, venue = 
     await verifyLots(trades, trade, service);
   }
   const b = await venue.book(trade.outcome, 0, market);
-  assertBook(b);
+  assertBook(b, trade.mode);
   const fill = getFill(b.bids, trade.shares, .001, market.rate, 'sell');
   if (!fill) throw fail('Insufficient bid depth to close this lot.', 409);
   const payout = fill.subtotal - fill.fees;

@@ -22,6 +22,16 @@ function limited(hostname, retryAt) {
   return error;
 }
 
+export function gatewayRetryAt(now = Date.now()) {
+  const retryAt = backoff.get(gateway);
+  return retryAt > now ? retryAt : undefined;
+}
+
+export function assertGatewayReady() {
+  const retryAt = gatewayRetryAt();
+  if (retryAt) throw limited('gateway.polymarket.us', retryAt);
+}
+
 async function fetchJSON(url, ttl) {
   const { origin, hostname } = new URL(url);
   if (backoff.get(origin) > Date.now()) throw limited(hostname, backoff.get(origin));

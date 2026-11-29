@@ -5,7 +5,7 @@ import { createUSDesk } from './server.js';
 import { assets } from './markets.js';
 import { sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
-import { bookPollMs, feedMessage } from './feed.js';
+import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
 import { clean, clip, columns, fitTerminalFrame, meter, metric, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
@@ -23,14 +23,15 @@ const cash = (n, digits = 2) => Number.isFinite(n) ? n.toLocaleString('en-US', {
 const pct = n => Number.isFinite(n) ? (100 * n).toFixed(2) + '%' : '—';
 const quote = n => Number.isFinite(n) ? Number((100 * n).toFixed(6)) + '¢' : '—';
 const clock = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
-const fresh = b => b?.tradable && Number.isFinite(b.timestamp) && Math.abs(Date.now() - b.timestamp) <= 15000;
 
 let tab = 0, asset = 'BTC', state, markets, selected, side, weatherList, weatherSlug, weather, crypto, data, notes, marks;
 let notice = '', query = '', polling = false, editing = false, stopping = false, stream, streamSlug, books = {}, prints = [], pollIssue;
 let entry = { probability: .65, limit: null, orderType: 'limit', budget: null, bankroll: null, takeProfit: null, stopLoss: null };
 let ticks = {};
 let reviewedTicket;
+let executionRetryAt = 0;
 const viewport = () => `${tab}:${output.columns}:${output.rows}`;
+const quoteRetryAt = () => Math.max(executionRetryAt, state?.gatewayRetryAt ?? 0);
 async function api(path, body) {
   const response = await fetch(base + '/api' + path, body == null ? undefined : { method: 'POST',
     headers: { origin: base, 'Content-Type': 'application/json', 'x-desk-token': state.token }, body: JSON.stringify(body) });
@@ -158,7 +159,8 @@ function render() {
       .slice(0, height).map(line => clip(line, width)).join('\r\n'));
     return;
   }
-  const message = tab >= 4 ? feedMessage(pollIssue, now) ?? notice : notice;
+  const message = quoteRetryAt() > now ? feedMessage({ retryAt: quoteRetryAt() }, now)
+    : tab >= 4 ? feedMessage(pollIssue, now) ?? notice : notice;
   const footer = [...(message ? [paint('  ' + clean(message), 'amber')] : []),
     paint(compact ? '  1–6 desks · s search · e edit · p place' : '  1–6 desks · s search / asset · m market · o side · e edit · p place · n note · a strategy', 'cyan'),
     paint(compact ? '  c cash out · x kill · q quit' : '  c cash out · d cancel · l mode · x kill switch · q quit', 'soft')];
@@ -192,7 +194,7 @@ function render() {
       metric('SPR', quote(bid != null && ask != null ? ask - bid : null), 'cyan')].join('  ');
     const bookStatus = bid == null || ask == null
       ? feedMessage(issue, now) ?? (snapshot ? 'Book stale, closed, or one side empty.' : 'No fresh quote. Execution blocked.') : null;
-    const bookTime = book ? book.source + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA';
+    const bookTime = book ? book.source + ' · ' + bookAgeLabel(book, now) + ' @ ' + clock(book.timestamp) : 'NO FRESH DATA';
     if (height < 22) {
       rows.push(paint(clean(marketLabel), 'cyan'), paint(bookTime, 'soft') + '  ' + metric('SIDE', outcome?.name ?? '—'), bbo);
       if (bookStatus?.includes(', retrying') && columns(bookStatus) > width) {
@@ -292,6 +294,7 @@ async function pick(rl, values, format) {
   return values[index];
 }
 async function command(key) {
+  if ((key === 'p' || key === 'c') && quoteRetryAt() > Date.now()) { render(); return; }
   if (key === 'p' && [0, 2, 3].includes(tab) && reviewedTicket !== viewport()) {
     notice = 'Resize to see ticket';
     render();
@@ -345,6 +348,7 @@ async function command(key) {
       const { m, outcome, calc, ref, probability, book } = ticket();
       if (!m?.accepting || !outcome || !book?.asks.length || !book?.bids.length || !calc.eligible || !(calc.stake > 0))
         throw new Error(feedMessage(focus().issue) ?? 'Ticket has no eligible executable order.');
+      if (!fresh(book, Date.now(), state.mode)) throw new Error('Live requires an order book at most 15s old. Wait for a fresh quote.');
       const confirm = state.mode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
       if (await ask(rl, 'Type ' + confirm) !== confirm) return;
       if (reviewedTicket !== viewport()) throw new Error('Resize to see ticket and review before submitting.');
@@ -386,7 +390,10 @@ async function command(key) {
         if (await ask(rl, 'Type ' + confirm) === confirm) await api('/close', { id: row.id, expectedMode: state.mode, confirm });
       }
     }
-  } catch (error) { notice = error.message; }
+  } catch (error) {
+    if (error.retryAt) executionRetryAt = error.retryAt;
+    else notice = error.message;
+  }
   finally {
     rl.close();
     if (!stopping) {

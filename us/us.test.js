@@ -6,15 +6,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { risk } from '../desk.js';
+import { bookAgeLabel, freshBook } from './feed.js';
 import { usLiveClient, usOrder, usSigner } from './live.js';
-import { book as usBook, cryptoDesk, displayBook, isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
+import { assertGatewayReady, book as usBook, cryptoDesk, displayBook, isCurrentCrypto, json, marketUS, normalizeBookUS } from './markets.js';
 import { getFill, researchStats, settingsDefault, sizedKelly } from './risk.js';
 import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
 import { terminalStatePoll } from './terminal-state.js';
 import { columns, fitTerminalFrame, meter, paint, panel, priceTick, trace } from './terminal-view.js';
-import { closeTrade, refreshTrade, submitTrade } from './trading.js';
+import { assertBook, closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
 
 const slug = 'us-fixture';
@@ -162,6 +163,43 @@ test('paper market fills walk the low ask first, obey limits, and book sell-side
   assert.ok(Math.abs(resting.fillPrice - .27) < 1e-10);
 });
 
+test('paper uses the real age of REST books, and both order and cash-out honor gateway cooldown', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  t.mock.method(Math, 'random', () => .5);
+  const wire = { ...rawBook(), transactTime: new Date(now - 22000).toISOString() };
+  const rest = { ...normalizeBookUS(wire, slug, true, marketUS(raw())), source: 'REST' };
+  assert.equal(bookAgeLabel(rest, now), '22s old');
+  assert.equal(freshBook(rest, now), true);
+  assert.equal(freshBook({ ...rest, source: 'WS' }, now), false);
+  assert.throws(() => assertBook(rest, 'live'), /22s old; 15s maximum for live trading/);
+  assert.doesNotThrow(() => assertBook({ ...rest, timestamp: now - 30000 }, 'paper'));
+  assert.throws(() => assertBook({ ...rest, timestamp: now - 30001 }, 'paper'), /30s maximum/);
+  let rateLimited = false;
+  const fetcher = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.ok(url.endsWith('/book'));
+    assert.equal(options.cache, 'no-store');
+    return rateLimited ? Response.json({}, { status: 429, headers: { 'Retry-After': '2' } }) : Response.json({ marketData: wire });
+  });
+  const ledger = state(), save = async () => {}, armed = () => true;
+  const exchange = { ...venue, book: usBook, assertGatewayReady };
+  const order = type => submitTrade({ input: { ...input, orderType: type, limit: .4 }, state: ledger, save, armed, mode: 'paper', venue: exchange });
+  const trade = await order('market');
+  const cashOut = () => closeTrade({ trade, trades: ledger.trades, save, armed, venue: exchange });
+  rateLimited = true;
+  const retry = error => error.status === 429 && error.retryAt === now + 2750 && /retrying in 3s/.test(error.message);
+  await assert.rejects(order('limit'), retry);
+  await assert.rejects(cashOut(), retry);
+  await assert.rejects(order('limit'), retry);
+  assert.equal(fetcher.mock.callCount(), 2);
+  assert.equal(trade.status, 'filled');
+  t.mock.timers.tick(2750);
+  rateLimited = false;
+  await cashOut();
+  assert.equal(fetcher.mock.callCount(), 3);
+  assert.equal(trade.status, 'settled');
+});
+
 test('paper preserves twenty different lots in the same market and rejects stale or empty snapshots', async () => {
   const ledger = state(), save = async () => {}, armed = () => true;
   for (let i = 0; i < 20; i++) {
@@ -174,7 +212,7 @@ test('paper preserves twenty different lots in the same market and rejects stale
   const place = (target, fakeBook) => submitTrade({ input, state: target, save, armed, mode: 'paper',
     venue: { ...venue, book: async () => fakeBook } });
   await assert.rejects(place(ledger, book()), /Twenty/);
-  await assert.rejects(place(state(), { ...book(), timestamp: Date.now() - 15001 }), /stale/);
+  await assert.rejects(place(state(), { ...book(), timestamp: Date.now() - 30001 }), /stale/);
   await assert.rejects(place(state(), { ...book(), asks: [] }), /empty/);
   await assert.rejects(place(state(), { ...book(), bids: [] }), /empty/);
 });

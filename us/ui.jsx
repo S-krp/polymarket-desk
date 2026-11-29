@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { sizedKelly, settingsDefault } from './risk.js';
 import { strategyNames } from './strategies.js';
-import { bookPollMs, feedMessage } from './feed.js';
+import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import './ui.css';
 
 const tabs = [['kelly', '◈', 'Kelly'], ['research', '▤', 'Research'], ['crypto', '⌁', '5-minute Crypto'],
@@ -11,7 +11,6 @@ const usd = (n, digits = 2) => Number.isFinite(n) ? n.toLocaleString('en-US', { 
 const price = n => Number.isFinite(n) ? Number((n * 100).toFixed(6)) + '¢' : '—';
 const pct = n => Number.isFinite(n) ? (n * 100).toFixed(2) + '%' : '—';
 const clock = t => t ? new Date(t).toLocaleTimeString() : '—';
-const fresh = (q, now) => !!q?.tradable && Number.isFinite(q.timestamp) && Math.abs(now - q.timestamp) <= 15000;
 
 async function api(path, body, token) {
   const result = await fetch('/api' + path, body == null ? undefined : { method: 'POST',
@@ -84,7 +83,7 @@ function Spark({ series }) {
 function Depth({ book, now, issue }) {
   const q = fresh(book, now) ? book : null;
   const bid = q?.bids[0], ask = q?.asks[0];
-  return <Box title="Order book" tag={q ? q.source + ' · ' + clock(q.timestamp) : 'NO FRESH DATA'}>
+  return <Box title="Order book" tag={q ? q.source + ' · ' + bookAgeLabel(q, now) + ' · ' + clock(q.timestamp) : 'NO FRESH DATA'}>
     <div className="stats"><Stat label="Best bid">{price(bid?.price)}</Stat><Stat label="Best ask">{price(ask?.price)}</Stat>
       <Stat label="Spread">{price(bid && ask ? ask.price - bid.price : null)}</Stat></div>
     {q && <div className="depth">{[['Bids', q.bids], ['Asks', q.asks]].map(([name, levels]) => <div key={name}>
@@ -102,6 +101,7 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
   const [budget, setBudget] = useState(''), [bank, setBank] = useState('');
   const [take, setTake] = useState(''), [stop, setStop] = useState('');
   const q = fresh(quote, now) ? quote : null;
+  const tooOldForLive = q && !fresh(q, now, state.mode);
   const ask = q?.asks[0]?.price;
   const entry = orderType === 'limit' && limit !== '' ? Number(limit) / 100 : ask;
   const probability = modelProbability ?? (prob === '' ? NaN : Number(prob) / 100);
@@ -127,7 +127,8 @@ function Ticket({ desk, market, outcome, quote, state, now, act, event, modelPro
     <div className="stats"><Stat label="Raw edge">{pct(calc.raw)}</Stat><Stat label="Net edge">{pct(calc.net)}</Stat>
       <Stat label="Full Kelly">{pct(calc.fraction)}</Stat><Stat label="Taker fee / share">{price(calc.fee)}</Stat>
       <Stat label="Capped stake">{usd(calc.stake)}</Stat></div>
-    {trading && <button className="primary" disabled={!market?.accepting || !outcome || !q?.bids.length || !ask || !calc.eligible || !(calc.stake > 0) || state.killed}
+    {trading && tooOldForLive && <Msg>Live requires an order book at most 15s old. Wait for a fresh quote.</Msg>}
+    {trading && <button className="primary" disabled={!market?.accepting || !outcome || !q?.bids.length || !ask || !calc.eligible || !(calc.stake > 0) || state.killed || tooOldForLive || state.quoteBlocked}
       onClick={() => act('/trade', { desk, slug: market.slug, outcome, event,
         probability, orderType, limit: entry, budget: calc.stake, takeProfit: take === '' ? null : Number(take), stopLoss: stop === '' ? null : Number(stop),
         expectedMode: state.mode, confirm: 'SEND LIVE ORDER' }, state.mode === 'live' ? 'SEND LIVE ORDER' : null)}>Review & place {orderType === 'market' ? 'market' : 'limit'}</button>}
@@ -261,7 +262,7 @@ function Ledger({ state, act }) {
         <td>{usd(t.cost)}</td><td>{usd(t.pnl ?? marks.value?.[t.id]?.pnl)}
           {marks.value?.[t.id] && <small>{price(marks.value[t.id].mark)} · {clock(marks.value[t.id].time)}</small>}</td>
         <td>{t.status === 'open' && <button onClick={() => act('/cancel', { id: t.id })}>Cancel</button>}
-          {t.status === 'filled' && !t.exit && t.mode === state.mode && <button onClick={() => act('/close',
+          {t.status === 'filled' && !t.exit && t.mode === state.mode && <button disabled={state.quoteBlocked} onClick={() => act('/close',
             { id: t.id, expectedMode: state.mode, confirm: 'CLOSE LIVE LOT' }, state.mode === 'live' ? 'CLOSE LIVE LOT' : null)}>Cash out</button>}</td>
       </tr>)}</tbody></table>{!rows.length && <p className="muted">No orders in this ledger.</p>}</div>
       {lastPage > 0 && <div className="inline"><button disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
@@ -289,11 +290,15 @@ function Risk({ state, act }) {
 function App() {
   const [tab, setTab] = useState('kelly'), [notice, setNotice] = useState(''), [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState(false);
+  const [executionRetryAt, setExecutionRetryAt] = useState(0);
   const stateFeed = useFeed('/state', 2500);
-  const state = stateFeed.value ?? { mode: 'paper', settings: settingsDefault, limits: {}, trades: [] };
+  const current = stateFeed.value ?? { mode: 'paper', settings: settingsDefault, limits: {}, trades: [] };
+  const retryAt = Math.max(executionRetryAt, current.gatewayRetryAt ?? 0);
+  const state = { ...current, quoteBlocked: retryAt > now };
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(timer); }, []);
   async function act(path, body, phrase) {
     if (!state.token || (busy && path !== '/kill')) return null;
+    if ((path === '/trade' || path === '/close') && retryAt > Date.now()) return null;
     if (phrase && window.prompt('Type ' + phrase + ' to confirm:') !== phrase) return null;
     setBusy(true);
     try {
@@ -301,7 +306,11 @@ function App() {
       setNotice(path === '/trade' ? 'Order recorded: ' + result.status : 'Saved.');
       stateFeed.reload();
       return result;
-    } catch (error) { setNotice(error.message); return null; }
+    } catch (error) {
+      if (error.retryAt) setExecutionRetryAt(error.retryAt);
+      else setNotice(error.message);
+      return null;
+    }
     finally { setBusy(false); }
   }
   return <div className="layout"><aside><div className="logo">◈ <span>POLYMARKET<strong>US / DESK</strong></span></div>
@@ -313,7 +322,7 @@ function App() {
       <div className="summary stats"><Stat label="Risk room">{usd(state.limits.available)}</Stat><Stat label="Gross losses today">{usd(state.limits.losses)}</Stat>
         <Stat label="Reserved">{usd(state.limits.reserved)}</Stat><Stat label="Realized P&L">{usd(state.limits.pnl)}</Stat>
         <Stat label="Price feed">{state.authenticatedFeed ? 'WS + REST' : 'REST'}</Stat></div>
-      <Msg>{stateFeed.error ?? notice}</Msg>
+      <Msg>{stateFeed.error ?? (state.quoteBlocked ? feedMessage({ retryAt }, now) : notice)}</Msg>
       {(tab === 'kelly' || tab === 'research') && <Market key={tab} research={tab === 'research'} state={state} now={now} act={act} />}
       {tab === 'crypto' && <Crypto state={state} now={now} act={act} />}
       {tab === 'weather' && <Weather state={state} now={now} act={act} />}
