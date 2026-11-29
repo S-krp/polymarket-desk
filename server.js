@@ -65,6 +65,9 @@ export async function createDesk({ dataDir = process.env.DATA_DIR ?? './data', r
     const signer = privateKeyToAccount(key).address.toLowerCase();
     const address = (local.address ?? process.env.POLYMARKET_WALLET_ADDRESS ?? signer).toLowerCase();
     if (session?.address === address && session.signer === signer) return session;
+    if (session && pendingLive().some(row => row.wallet === session.address)) {
+      throw fail('Reconcile outstanding live orders before switching wallets.', 409);
+    }
     const client = await liveClient(key, address, rpc);
     session = { client, address, signer };
     return session;
@@ -233,6 +236,7 @@ export async function createDesk({ dataDir = process.env.DATA_DIR ?? './data', r
     return { mode: mode() };
   }, body => { if (body.confirm === 'PAPER') disarmLive(); });
   post('/wallet/create', async ({ password, imported }) => {
+    if (pendingLive().length) throw fail('Reconcile outstanding live orders before creating or importing a wallet.', 409);
     const address = await wallet.create(password, imported);
     if (session) await stopLive();
     session = undefined;

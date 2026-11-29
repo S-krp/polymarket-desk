@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -103,4 +103,28 @@ test('creating a local wallet disarms the env signer and requires unlocking befo
   assert.equal((await order).status, 409);
   assert.equal((await stopping).status, 200);
   assert.deepEqual((await state()).trades, []);
+});
+
+test('creating or importing a wallet is refused before writing a keystore if an old live order is unreconciled', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'desk-test-'));
+  const trade = { mode: 'live', status: 'open', wallet: 'old-wallet', orderId: 'old-order', cost: 5 };
+  await writeFile(join(dir, 'desk.json'), JSON.stringify({ settings: { bankroll: 1000, dailyLoss: 100 }, trades: [trade], notes: [] }));
+  const server = (await createDesk({ dataDir: dir, port: 0 })).start({ quiet: true });
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const { token } = await (await fetch(origin + '/api/state')).json();
+  const result = await fetch(origin + '/api/wallet/create', {
+    method: 'POST', headers: { origin, 'x-desk-token': token, 'content-type': 'application/json' },
+    body: JSON.stringify({ password: 'offline test password', imported: generatePrivateKey() }),
+  });
+  assert.equal(result.status, 409);
+  assert.match((await result.json()).error, /reconcile/i);
+  await assert.rejects(stat(join(dir, 'wallet.json')), { code: 'ENOENT' });
+  const state = await (await fetch(origin + '/api/state')).json();
+  assert.deepEqual(state.trades, [trade]);
+  assert.equal(state.pendingLive, 1);
 });
