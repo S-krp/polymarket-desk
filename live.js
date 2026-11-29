@@ -7,7 +7,7 @@ export async function assertRegion() {
 }
 
 export async function liveClient(key, wallet, rpc) {
-  const [{ createSecureClient, OrderSide, OrderType }, { privateKey }, { http }, { polygon }] = await Promise.all([
+  const [{ createSecureClient, OrderSide, OrderType, WalletType }, { privateKey }, { http }, { polygon }] = await Promise.all([
     import('@polymarket/client'), import('@polymarket/client/viem'), import('viem'), import('viem/chains'),
   ]);
   const signer = privateKey(key, { chain: polygon, transport: http(rpc) });
@@ -17,7 +17,9 @@ export async function liveClient(key, wallet, rpc) {
   return {
     async openOrders() {
       const result = [];
-      for await (const page of client.listWalletOpenOrders()) result.push(...page.items);
+      const pages = client.account.walletType === WalletType.DEPOSIT_WALLET
+        ? client.listWalletOpenOrders() : client.listOpenOrders();
+      for await (const page of pages) result.push(...page.items);
       return result;
     },
     async submit(trade) {
