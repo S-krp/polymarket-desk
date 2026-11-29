@@ -1,6 +1,7 @@
 import { emitKeypressEvents } from 'node:readline';
 import { createDesk } from './server.js';
 import { assets, defaults, sizedKelly } from './desk.js';
+import { cash } from './terminal-format.js';
 
 const input = process.stdin;
 const output = process.stdout;
@@ -28,7 +29,6 @@ const clip = (text, width) => {
 const pad = (x, n) => x + ' '.repeat(Math.max(0, n - Array.from(plain(x)).length));
 const p = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
 const pp = n => n == null ? '—' : (n >= 0 ? '+' : '') + (n * 100).toFixed(2) + 'pp';
-const cash = (n, digits = 2) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const cents = n => n == null ? '—' : Number((n * 100).toFixed(2)) + '¢';
 const time = ms => ms ? new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
 const chart = values => {
