@@ -81,3 +81,10 @@ export function fitTerminalFrame(header, rows, footer, height, ticket) {
     ticketVisible: !!ticket && ticket.end <= room && ticket.required.every(line => columns(line) <= ticket.width),
   };
 }
+
+export function orderReviewFrame(title, review, prompt, width, height) {
+  if (width < 6 || columns(prompt) > width) return null;
+  const body = review.flatMap(line => wrap(line, width - 4));
+  if (body.length + 3 > height) return null;
+  return [...panel(title, body, width), paint(prompt, 'mint')];
+}

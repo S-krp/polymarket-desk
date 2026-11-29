@@ -14,7 +14,7 @@ import { createUSDesk } from './server.js';
 import { cryptoSignal, strategyNames } from './strategies.js';
 import { readMarketFrame, streamMarket } from './stream.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { clip, columns, fitTerminalFrame, meter, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
+import { clip, columns, fitTerminalFrame, meter, orderReviewFrame, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
 import { assertBook, closeTrade, refreshTrade, submitTrade } from './trading.js';
 import { weatherRange } from './weather.js';
 
@@ -159,6 +159,18 @@ test('terminal order review accepts an ellipsized question but not a clipped sid
   const confirmation = wrap('Market: ' + longQuestion, 29);
   assert.ok(confirmation.every(line => columns(line) <= 29));
   assert.equal(confirmation.join(''), 'Market: ' + longQuestion);
+});
+
+test('terminal confirmation requires room for the full wrapped review and one-line prompt', () => {
+  const title = 'Paper order review', prompt = 'BUY Up @≤30¢ · $3.70 total · confirm? [y/N]';
+  const review = ['Market: ' + 'Window '.repeat(10) + 'ends here?', 'Side: Up', 'Estimated contracts: 10', 'Estimated fee: $0.15'];
+  const full = orderReviewFrame(title, review, prompt, 48, 8);
+  assert.equal(full.length, 8);
+  assert.ok(full.every(line => columns(line) <= 48));
+  assert.match(full.at(-1), /BUY Up @≤30¢ · \$3\.70 total · confirm\? \[y\/N\]/);
+  assert.ok(full.some(line => line.includes('ends here?')));
+  assert.equal(orderReviewFrame(title, review, prompt, 48, 7), null);
+  assert.equal(orderReviewFrame(title, review, prompt, columns(prompt) - 1, 20), null);
 });
 
 test('paper market fills walk the low ask first, obey limits, and book sell-side fees', async () => {

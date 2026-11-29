@@ -7,7 +7,7 @@ import { buyOrderTerms, getFill, kellyEdgeBlock, sizedKelly } from './risk.js';
 import { strategyNames } from './strategies.js';
 import { bookAgeLabel, bookPollMs, feedMessage, freshBook as fresh } from './feed.js';
 import { terminalStatePoll } from './terminal-state.js';
-import { clean, clip, columns, fitTerminalFrame, meter, metric, pad, paint, panel, priceTick, trace, wrap } from './terminal-view.js';
+import { clean, clip, columns, fitTerminalFrame, meter, metric, orderReviewFrame, pad, paint, panel, priceTick, trace } from './terminal-view.js';
 
 const input = process.stdin, output = process.stdout;
 if (!input.isTTY || !output.isTTY) {
@@ -299,17 +299,46 @@ async function pick(rl, values, format) {
   if (!Number.isInteger(index) || !values[index]) throw new Error('No selection.');
   return values[index];
 }
+
+async function confirmOrder(title, review, prompt) {
+  const resized = new Error('Resize to review order');
+  const size = viewport();
+  const frame = orderReviewFrame(title, review, prompt, output.columns - 1, output.rows);
+  if (!frame) throw resized;
+  const accepted = await new Promise((resolve, reject) => {
+    const onResize = () => {
+      input.off('keypress', onKey);
+      reject(resized);
+    };
+    const onKey = (_, key) => {
+      output.off('resize', onResize);
+      resolve(key?.name === 'y' && !key.ctrl && !key.meta);
+    };
+    input.once('keypress', onKey);
+    output.once('resize', onResize);
+    output.write('\x1b[H\x1b[2J' + frame.join('\r\n'));
+  });
+  if (size !== viewport()) throw resized;
+  return accepted && !stopping;
+}
+
 async function command(key) {
   if ((key === 'p' || key === 'c') && quoteRetryAt() > Date.now()) { render(); return; }
-  if (key === 'p' && [0, 2, 3].includes(tab) && reviewedTicket !== viewport()) {
-    notice = 'Resize to see ticket';
-    render();
-    return;
+  if (key === 'p') {
+    if (![0, 2, 3].includes(tab)) return;
+    if (reviewedTicket !== viewport()) {
+      notice = 'Resize to see ticket';
+      render();
+      return;
+    }
   }
   editing = true;
-  input.setRawMode(false);
-  output.write('\x1b[?25h\x1b[H\x1b[2J');
-  const rl = createInterface({ input, output, terminal: true });
+  let rl;
+  if (key !== 'p') {
+    input.setRawMode(false);
+    output.write('\x1b[?25h\x1b[H\x1b[2J');
+    rl = createInterface({ input, output, terminal: true });
+  }
   try {
     if (key === 's' && tab <= 1) {
       query = await ask(rl, 'Search markets');
@@ -350,7 +379,7 @@ async function command(key) {
       if (Object.values(fields).some(x => typeof x === 'number' && !Number.isFinite(x))
         || (fields.orderType && !['market', 'limit'].includes(fields.orderType))) throw new Error('Invalid ticket value.');
       entry = { ...entry, ...fields };
-    } else if (key === 'p' && [0, 2, 3].includes(tab)) {
+    } else if (key === 'p') {
       const { m, outcome, calc, ref, probability, book } = ticket();
       if (!m?.accepting || !outcome || !book?.asks.length || !book?.bids.length || !calc.eligible || !(calc.stake > 0))
         throw new Error(feedMessage(focus().issue) ?? 'Ticket has no eligible executable order.');
@@ -371,10 +400,11 @@ async function command(key) {
             `Maximum reserved stake (incl. fee): ${cash(terms.cost, 8)}`]),
         `Spend cap: ${cash(calc.stake)}`,
         'The desk rechecks a fresh book before sending. Estimates can change.'];
-      output.write(review.flatMap(line => wrap(line, Math.max(2, (output.columns || 108) - 1))).join('\n') + '\n\n');
+      const sideName = clean(outcome.name);
+      const amount = fill ? cash(fill.cost, 8) + ' total' : cash(terms.cost, 8) + ' max';
+      const prompt = `BUY ${sideName} @≤${quote(terms.limit)} · ${amount} · confirm? [y/N]`;
+      if (!await confirmOrder(expectedMode + ' order review', review, prompt)) return;
       const confirm = expectedMode === 'live' ? 'SEND LIVE ORDER' : 'PLACE PAPER ORDER';
-      if (await ask(rl, 'Type ' + confirm) !== confirm) return;
-      if (reviewedTicket !== viewport()) throw new Error('Resize to see ticket and review before submitting.');
       const row = await api('/trade', { ...entry, probability, limit: ref, budget: calc.stake, slug: m.slug, outcome: outcome.id,
         desk: ['kelly', '', 'crypto', 'weather'][tab], expectedMode, event: weatherSlug, confirm });
       notice = 'Order ' + row.status + (row.fillPrice != null ? ' · ' + quote(row.fillPrice) + ' · fee ' + cash(row.fees, 8) : '');
@@ -418,7 +448,7 @@ async function command(key) {
     else notice = error.message;
   }
   finally {
-    rl.close();
+    rl?.close();
     if (!stopping) {
       input.setRawMode(true);
       input.resume();
