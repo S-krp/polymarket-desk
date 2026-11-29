@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { assets, checkRisk, fail, feePerShare, getFill, isPending, number, risk, sizedKelly, windowStart, winner } from './desk.js';
+import { assets, checkRisk, fail, feePerShare, getFill, isPending, number, risk, settlementPayouts, sizedKelly, windowStart } from './desk.js';
 import { assertRegion } from './live.js';
 import { book, bySlug, settlementMarket } from './markets.js';
 import { weatherDesk } from './weather.js';
@@ -129,9 +129,9 @@ export async function refreshTrade(trade, service) {
   }
   if (trade.status !== 'filled') return;
   const market = hasEnded || !trade.end ? await settlementMarket(trade.slug, trade.condition, now) : await bySlug(trade.slug, 10000);
-  const result = market && winner(market);
-  if (result && market.outcomes.some(o => o.id === trade.outcome)) {
-    const payout = result === trade.outcome ? trade.shares : 0;
+  const payoutPerShare = market && settlementPayouts(market)?.get(trade.outcome);
+  if (payoutPerShare != null) {
+    const payout = payoutPerShare * trade.shares;
     Object.assign(trade, { status: 'settled', payout, pnl: payout - trade.cost, settledAt: Date.now() });
   }
 }

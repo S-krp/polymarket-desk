@@ -48,6 +48,12 @@ export function winner(market) {
     ? market.outcomes[index].id : null;
 }
 
+export function settlementPayouts(market) {
+  if (!market.closed || market.resolution !== 'resolved') return null;
+  return winner(market) || (market.outcomes.length === 2 && market.outcomes.every(o => o.price === .5))
+    ? new Map(market.outcomes.map(o => [o.id, o.price])) : null;
+}
+
 const pending = new Set(['open', 'filled', 'submitting', 'unverified']);
 export const isPending = trade => pending.has(trade.status);
 

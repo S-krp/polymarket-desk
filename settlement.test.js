@@ -41,3 +41,22 @@ test('ended positions retry fresh official resolution and reserve the worst case
   assert.equal(trade.status, 'settled');
   assert.deepEqual(risk(trades, 'paper', settings), { pnl: -10, losses: 10, reserved: 3, halted: false, available: 0 });
 });
+
+test('official 50/50 resolutions pay half per share and release both reserves', async t => {
+  const end = new Date(Date.now() - 1000).toISOString();
+  const trades = ['123', '456'].map(outcome => ({ desk: 'kelly', mode: 'paper', status: 'filled',
+    slug: 'split-test-market', end, outcome, shares: 10, cost: 6 }));
+  const request = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(new URL(url).hostname, 'gamma-api.polymarket.com');
+    return Response.json({ closed: true, umaResolutionStatus: 'resolved', clobTokenIds: '["123","456"]',
+      outcomes: '["Yes","No"]', outcomePrices: '["0.5","0.5"]' });
+  });
+  await Promise.all(trades.map(trade => refreshTrade(trade)));
+  assert.equal(request.mock.callCount(), 1);
+  for (const trade of trades) {
+    assert.equal(trade.status, 'settled');
+    assert.equal(trade.payout, 5);
+    assert.equal(trade.pnl, -1);
+  }
+  assert.equal(risk(trades, 'paper', { bankroll: 1000, dailyLoss: 20 }).reserved, 0);
+});

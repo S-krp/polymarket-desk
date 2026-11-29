@@ -1,4 +1,4 @@
-import { assets, fail, feeRate, windowStart, winner } from './desk.js';
+import { assets, fail, feeRate, settlementPayouts, windowStart, winner } from './desk.js';
 
 export const gamma = 'https://gamma-api.polymarket.com';
 const clob = 'https://clob.polymarket.com';
@@ -51,7 +51,7 @@ function freshSettlement(url, now) {
 
 async function fetchSettlement(slug, condition, now) {
   const gammaMarket = await freshSettlement(`${gamma}/markets/slug/${slug}`, now).then(market).catch(() => null);
-  if (gammaMarket && winner(gammaMarket)) return gammaMarket;
+  if (gammaMarket && settlementPayouts(gammaMarket)) return gammaMarket;
   condition = condition ?? gammaMarket?.condition;
   if (!/^0x[\da-f]{64}$/i.test(condition ?? '')) return null;
   const venue = await freshSettlement(`${clob}/markets/${condition}`, now).catch(() => null);
